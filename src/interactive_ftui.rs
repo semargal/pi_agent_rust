@@ -13722,7 +13722,7 @@ async fn send_status_snapshot(
 }
 
 /// The compact status row keeps model and context first; optional details
-/// drop before they can wrap into the prompt. Colors come from the active theme.
+/// drop before they can wrap into the prompt. The meter uses the quota palette.
 fn render_compact_status(
     snapshot: &crate::interactive::FtuiStatusSnapshot,
     width: usize,
@@ -13748,7 +13748,17 @@ fn render_compact_status(
         }
     };
 
-    let context = format!("CTX {}%", snapshot.context_pct);
+    let pct = snapshot.context_pct.min(100);
+    // Leave eight cells for the model plus the three-cell separator.
+    let mut context = format!("CTX {pct}%");
+    if width >= display_width(&context) + 6 + 11 {
+        let filled = (usize::from(pct) * 5 + 50) / 100;
+        context = format!(
+            "CTX {}{} {pct}%",
+            "█".repeat(filled),
+            "░".repeat(5 - filled)
+        );
+    }
     let model = sanitize(&snapshot.model);
     let effort = sanitize(snapshot.thinking.as_deref().unwrap_or("")).to_uppercase();
     let model_and_effort = if effort.is_empty() || effort == "OFF" {
@@ -13756,10 +13766,10 @@ fn render_compact_status(
     } else {
         format!("{model} · {effort}")
     };
-    let model_width = if width >= display_width(&context) + 11 {
-        width - display_width(&context) - 3
-    } else {
+    let model_width = if width < display_width(&context) {
         width
+    } else {
+        width.saturating_sub(display_width(&context) + 3)
     };
     if model_width > 0 {
         push(
@@ -13767,14 +13777,13 @@ fn render_compact_status(
             ftui::Style::new().bold().fg(palette.accent),
         );
     }
-    let ctx_style = if snapshot.context_pct >= 80 {
-        ftui::Style::new().fg(palette.error)
-    } else if snapshot.context_pct >= 50 {
-        ftui::Style::new().fg(palette.warning)
-    } else {
-        ftui::Style::new()
+    // Match the usage board's xterm colors (167, 179, 108).
+    let color = match pct {
+        80.. => ftui::PackedRgba::rgb(215, 95, 95),
+        50.. => ftui::PackedRgba::rgb(215, 175, 95),
+        _ => ftui::PackedRgba::rgb(135, 175, 135),
     };
-    push(context, ctx_style);
+    push(context, ftui::Style::new().fg(color));
     if !snapshot.mode.eq_ignore_ascii_case("act") {
         push(
             sanitize(&snapshot.mode).to_uppercase(),
@@ -20223,7 +20232,7 @@ mod tests {
         assert!(rendered.contains("DeepSeek V4 Pro"), "{rendered}");
         assert!(!rendered.contains("deepseek/"), "{rendered}");
         assert!(rendered.contains("HIGH"), "{rendered}");
-        assert!(rendered.contains("CTX 42%"), "{rendered}");
+        assert!(rendered.contains("CTX ██░░░ 42%"), "{rendered}");
         assert!(!rendered.contains("ACT"), "{rendered}");
         assert!(!rendered.contains(''), "{rendered}");
     }
@@ -20241,7 +20250,9 @@ mod tests {
         for width in 0..=100 {
             let spans = render_compact_status(&snapshot, width, &FtuiPalette::default());
             assert!(spans.iter().map(ftui::text::Span::width).sum::<usize>() <= width);
-            if width >= 40 {
+            if width >= 24 {
+                assert!(spans.iter().any(|span| span.as_str() == "CTX ███░░ 65%"));
+            } else if width >= 7 {
                 assert!(spans.iter().any(|span| span.as_str() == "CTX 65%"));
             }
         }
