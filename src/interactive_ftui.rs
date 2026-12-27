@@ -75,6 +75,7 @@ mod queued_compaction;
 pub mod session_pins;
 mod settings;
 mod textarea;
+mod transcript_drag;
 pub mod tool_progress;
 mod workspace_commands;
 
@@ -2496,6 +2497,7 @@ pub struct PiFtuiModel {
     /// from the live terminal size so a resize re-clamps against fresh
     /// geometry rather than the pre-resize frame.
     rendered_total_lines: std::cell::Cell<usize>,
+    transcript_drag: std::cell::RefCell<transcript_drag::Selection>,
     /// The input editor (ftui-widgets TextArea replaces bubbles TextArea).
     input: TextArea,
     /// Slash-command completion popup (issue #208). Shares the dropdown
@@ -3006,6 +3008,7 @@ impl PiFtuiModel {
             rendered_frame_height: std::cell::Cell::new(0),
             scroll_from_tail: 0,
             rendered_total_lines: std::cell::Cell::new(0),
+            transcript_drag: std::cell::RefCell::default(),
             agent_rx: Arc::new(Mutex::new(Some(agent_rx))),
             web_remote: None,
 
@@ -7774,6 +7777,9 @@ impl PiFtuiModel {
         if self.suspending && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)) {
             return Cmd::none();
         }
+        if matches!(event, Event::Resize { .. } | Event::Key(_) | Event::Paste(_)) {
+            self.transcript_drag.get_mut().clear();
+        }
         if self.handle_browser_term(event) {
             return self.take_busy_tick();
         }
@@ -8454,9 +8460,15 @@ impl PiFtuiModel {
             }
             Event::Mouse(_) if !self.mouse => {}
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll_up(3),
-                MouseEventKind::ScrollDown => self.scroll_down(3),
-                _ if self.editor_mouse_active() => {
+                MouseEventKind::ScrollUp => {
+                    self.transcript_drag.get_mut().clear();
+                    self.scroll_up(3);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.transcript_drag.get_mut().clear();
+                    self.scroll_down(3);
+                }
+                _ => {
                     let mut local = *mouse;
                     if !self.alt_screen {
                         let height = self.rendered_frame_height.get();
@@ -8474,11 +8486,21 @@ impl PiFtuiModel {
                         // releases outside it must still end the gesture.
                         local.y = mouse.y.saturating_sub(top);
                     }
-                    if self.input.handle_event(&Event::Mouse(local)) {
+                    if !self.web_sensitive_surface()
+                        && self.web_remote.as_ref().is_none_or(|web| !web.panel_open)
+                        && let Some(copy) = self.transcript_drag.get_mut().mouse(&local)
+                    {
+                        self.input.reset_mouse_interaction();
+                        if let Some(text) = copy {
+                            let outcome = crate::interactive::copy_text_to_clipboard(&text);
+                            if outcome != "Copied to clipboard" {
+                                self.set_error_banner(outcome);
+                            }
+                        }
+                    } else if self.editor_mouse_active() && self.input.handle_event(&Event::Mouse(local)) {
                         self.maybe_trigger_autocomplete();
                     }
                 }
-                _ => {}
             },
             Event::Resize { width, height } => {
                 // Mouse coordinates belong to the last painted viewport.
@@ -9735,6 +9757,9 @@ impl Model for PiFtuiModel {
             self.publish_web_frame(frame, scope.as_ref());
             self.render_local_web_panel(frame);
         }
+        if self.web_sensitive_surface() || self.web_remote.as_ref().is_some_and(|web| web.panel_open) {
+            self.transcript_drag.borrow_mut().clear();
+        }
         self.rendered_frame_height.set(frame.height());
         // A frame may skip the editor or display its retained draft behind
         // another owner. Neither leaves an interactive hit area behind.
@@ -10032,6 +10057,12 @@ impl PiFtuiModel {
             let window =
                 Text::from_lines(body_text.lines().iter().skip(offset).take(visible).cloned());
             Paragraph::new(window).render(regions.body, frame);
+            if self.mouse && !self.web_sensitive_surface() {
+                let end = (offset + visible).min(total_lines);
+                self.transcript_drag.borrow_mut().paint(
+                    frame, regions.body, &body_text.lines()[offset..end], offset,
+                );
+            }
             from_tail
         };
 
@@ -19475,6 +19506,57 @@ mod tests {
             assert_eq!(sim.model().input.undo_op_count(), 0);
             assert_eq!(sim.model().input.text(), "first\nsecond");
         }
+    }
+
+    fn mouse_sim(draft: &str) -> ProgramSimulator<PiFtuiModel> {
+        let (_tx, mut model) = new_model();
+        model.input.set_text(draft);
+        let mut sim = ProgramSimulator::new(model.with_mouse_enabled(true).with_alt_screen(true));
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 30,
+            height: 12,
+        });
+        for index in 0..20 {
+            sim.send(PiFtuiMsg::Agent(PiMsg::System(format!("line {index}"))));
+        }
+        let _ = frame_with_cursor(sim.model(), 30, 12);
+        sim
+    }
+
+    #[test]
+    fn wheel_scrolls_the_transcript_and_keeps_the_draft() {
+        let mut sim = mouse_sim("first\nsecond");
+        let before = sim.model().input.cursor();
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 2));
+        sim.inject_event(mouse(MouseEventKind::ScrollUp, 2, 2));
+        assert_eq!(sim.model().scroll_from_tail, 3);
+        assert!(!sim.model().transcript_drag.borrow().is_dragging());
+        assert_eq!(sim.model().input.text(), "first\nsecond");
+        assert_eq!(sim.model().input.cursor(), before);
+        sim.inject_event(mouse(MouseEventKind::ScrollDown, 2, 2));
+        assert_eq!(sim.model().scroll_from_tail, 0);
+        assert_eq!(sim.model().input.text(), "first\nsecond");
+    }
+
+    #[test]
+    fn a_drag_that_starts_in_the_editor_goes_to_the_editor() {
+        let mut sim = mouse_sim("first\nsecond");
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
+        assert!(!sim.model().transcript_drag.borrow().is_dragging());
+        sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
+        assert_eq!(
+            sim.model().input.selected_text().as_deref(),
+            Some("irst\nsec")
+        );
+        // The mirror case: a drag that starts on the transcript leaves the editor alone.
+        let mut sim = mouse_sim("first\nsecond");
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 2));
+        let _ = frame_with_cursor(sim.model(), 30, 12);
+        sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 3));
+        assert!(sim.model().transcript_drag.borrow().is_dragging());
+        assert!(sim.model().input.selection().is_none());
     }
 
     #[test]
