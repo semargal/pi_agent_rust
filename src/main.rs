@@ -680,6 +680,10 @@ fn should_retry_selection_after_extensions(
     if message.contains("[model_scope_disabled]") || message.contains("[model_scope_empty]") {
         return true;
     }
+    // A saved default may name a model that only an extension registers.
+    if pi::app::is_unresolved_default_model(err) {
+        return true;
+    }
     if cli.provider.is_none() && cli.model.is_none() {
         return false;
     }

@@ -734,6 +734,15 @@ fn interpret_model_spec<'a>(
     }
 }
 
+/// Marks the unresolved default model error, so a caller can retry once after
+/// extensions have registered their models.
+pub const DEFAULT_MODEL_UNRESOLVED: &str = "[DEFAULT_MODEL_UNRESOLVED]";
+
+/// Whether `error` is an unresolved configured default model.
+pub fn is_unresolved_default_model(error: &anyhow::Error) -> bool {
+    error.to_string().contains(DEFAULT_MODEL_UNRESOLVED)
+}
+
 fn resolve_configured_model(
     config: &Config,
     registry: &ModelRegistry,
@@ -769,7 +778,7 @@ fn resolve_configured_model(
                 |provider| format!("provider '{provider}', model '{id}'"),
             );
             anyhow::anyhow!(
-                "Configured default_model '{spec}' could not be resolved ({destination}). \
+                "{DEFAULT_MODEL_UNRESOLVED} Configured default_model '{spec}' could not be resolved ({destination}). \
              Run pi --list-models to inspect model IDs, check default_provider, or use \
              --provider/--model to override the default. A resolvable provider/model \
              prefix takes precedence over default_provider."
@@ -2984,6 +2993,62 @@ mod tests {
             assert!(error.contains("enabled_models/--models"), "{error}");
             assert!(error.contains("--list-models"), "{error}");
         }
+    }
+
+    fn select_default(config: &Config, registry: &ModelRegistry) -> Result<ModelSelection> {
+        let mut cli = cli::Cli::parse_from(["pi"]);
+        cli.provider = None;
+        cli.model = None;
+        cli.api_key = None;
+        select_model_and_thinking(
+            &cli,
+            config,
+            &Session::in_memory(),
+            registry,
+            &[],
+            Path::new("/tmp/pi-default-model-test"),
+        )
+    }
+
+    #[test]
+    fn a_default_model_from_an_extension_is_looked_up_again_after_extensions_load() {
+        let config = Config {
+            default_provider: Some("claude-code".to_string()),
+            default_model: Some("claude-opus-5-6".to_string()),
+            ..Config::default()
+        };
+        let mut registry = registry_with_entries(vec![test_model_entry("gpt-4o", "openai", false)]);
+        let error = select_default(&config, &registry).expect_err("not registered yet");
+        assert!(is_unresolved_default_model(&error), "{error}");
+
+        registry.merge_entries(vec![test_model_entry("claude-opus-5-6", "claude-code", true)]);
+        let selection = select_default(&config, &registry).expect("registered later");
+        assert_eq!(selection.model_entry.model.provider, "claude-code");
+        assert_eq!(selection.model_entry.model.id, "claude-opus-5-6");
+    }
+
+    #[test]
+    fn a_wrong_default_model_still_gives_the_clear_error() {
+        let config = Config {
+            default_provider: Some("claude-code".to_string()),
+            default_model: Some("claude-typo".to_string()),
+            ..Config::default()
+        };
+        let mut registry = registry_with_entries(vec![test_model_entry("gpt-4o", "openai", false)]);
+        // Before and after an extension registered other models.
+        for stage in ["no extensions", "after registration"] {
+            let error = select_default(&config, &registry).expect_err(stage);
+            let text = error.to_string();
+            assert!(is_unresolved_default_model(&error), "{stage}: {text}");
+            assert!(
+                text.contains("Configured default_model 'claude-typo' could not be resolved"),
+                "{stage}: {text}"
+            );
+            assert!(text.contains("--list-models"), "{stage}: {text}");
+            registry.merge_entries(vec![test_model_entry("claude-opus-5-6", "claude-code", true)]);
+        }
+        // Other startup errors are not mistaken for it.
+        assert!(!is_unresolved_default_model(&anyhow::anyhow!("model not found")));
     }
 
     #[test]
