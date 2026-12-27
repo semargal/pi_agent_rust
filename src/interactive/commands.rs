@@ -1007,6 +1007,33 @@ pub fn strip_thinking_level_suffix(pattern: &str) -> &str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn copy_via_wl_copy(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let write_result = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("wl-copy stdin unavailable"))
+        .and_then(|mut stdin| stdin.write_all(text.as_bytes()));
+    let status = child.wait()?;
+    write_result?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "wl-copy exited with {status}"
+        )))
+    }
+}
+
 /// Put `text` on the system clipboard, falling back to a private temp file,
 /// and return the sentence describing what happened.
 ///
@@ -1069,6 +1096,13 @@ pub(super) fn set_system_clipboard_text(text: &str) -> std::io::Result<()> {
 
     #[cfg(not(windows))]
     {
+        // Prefer the native Wayland clipboard over Xwayland when available.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+            && copy_via_wl_copy(text).is_ok()
+        {
+            return Ok(());
+        }
         if running_under_wsl() && copy_via_clip_exe(text).is_ok() {
             return Ok(());
         }

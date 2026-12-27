@@ -984,9 +984,9 @@ fn fenced_code_blocks(text: &str) -> Vec<(String, String)> {
     blocks
 }
 
-/// What `/copy` offers, newest first: each reply, and each code block in
-/// it, as `(picker row, text to copy)` (OMP's copy selector).
-fn copy_choices(transcript: &[TranscriptEntry]) -> Vec<(String, String)> {
+/// What `/copy` offers, newest first: a snapshot of any streaming reply,
+/// followed by the saved replies and their code blocks.
+fn copy_choices(transcript: &[TranscriptEntry], streaming: &str) -> Vec<(String, String)> {
     fn first_line(text: &str) -> String {
         let line = text
             .lines()
@@ -1001,6 +1001,12 @@ fn copy_choices(transcript: &[TranscriptEntry]) -> Vec<(String, String)> {
         }
     }
     let mut choices = Vec::new();
+    if !streaming.trim().is_empty() {
+        choices.push((
+            format!("reply (in progress): {}", first_line(streaming)),
+            streaming.to_string(),
+        ));
+    }
     for entry in transcript.iter().rev() {
         if entry.role != EntryRole::Assistant || entry.text.trim().is_empty() {
             continue;
@@ -2363,7 +2369,7 @@ pub struct PiFtuiModel {
     /// A tick stopped during a terminal handoff. Completion rearms it once;
     /// if no tick was consumed, the already-pending chain remains sufficient.
     heartbeat_parked: bool,
-    /// Usage summary from the last completed turn, shown in the footer.
+    /// Usage summary from the last completed turn, shown in the header.
     usage_line: Option<String>,
     /// Theme-derived colors for chrome and role styling.
     palette: FtuiPalette,
@@ -2406,7 +2412,7 @@ pub struct PiFtuiModel {
     /// Widgets extensions set via `ui.setWidget(key, lines)`, by key, shown
     /// above the editor as OMP shows them. A missing or empty list removes
     /// that key.
-    ext_widgets: std::collections::BTreeMap<String, Vec<String>>,
+    ext_widgets: std::collections::BTreeMap<String, Vec<ftui::text::Line<'static>>>,
     /// Ask-tool card currently collecting answers via the editor.
     active_ask: Option<ActiveAsk>,
     /// Extension UI prompt currently collecting a reply (bd-1eoh4).
@@ -2631,14 +2637,12 @@ struct Regions {
     body: Rect,
     /// Pinned error banner row (present only while an error is undissmissed).
     banner: Rect,
-    status: Rect,
-    /// Extension widgets (`ui.setWidget`) above the editor; zero rows while
-    /// none are set.
-    widgets: Rect,
-    /// Slash-command completion popup, directly above the editor (issue
-    /// #208); zero rows while no suggestions are showing.
     completion: Rect,
+    upper_rule: Rect,
     input: Rect,
+    lower_rule: Rect,
+    status: Rect,
+    widgets: Rect,
     footer: Rect,
 }
 
@@ -2835,10 +2839,8 @@ const DEFAULT_COMPLETION_ROWS: usize = 5;
 /// Keyboard hint rendered under the suggestion rows.
 const COMPLETION_HINT: &str = "↑↓ move · Tab/Enter accept · Esc dismiss";
 
-/// Rows of single-line chrome around the conversation body: header, status,
-/// footer. The input region's height is dynamic (see
-/// [`PiFtuiModel::input_rows`]), so total chrome = this + input rows.
-const FIXED_CHROME_ROWS: u16 = 3;
+/// Header, two editor rules, and status. The editor and footer vary in height.
+const FIXED_CHROME_ROWS: u16 = 4;
 
 /// The input editor grows with its content up to this many rows.
 const MAX_INPUT_ROWS: u16 = 5;
@@ -2906,6 +2908,7 @@ fn layout_regions(
     banner_rows: u16,
     widget_rows: u16,
     completion_rows: u16,
+    footer_rows: u16,
 ) -> Regions {
     use ftui::layout::{Constraint, Flex};
     let rects = Flex::vertical()
@@ -2913,22 +2916,26 @@ fn layout_regions(
             Constraint::Fixed(1),               // header
             Constraint::Fill,                   // conversation body
             Constraint::Fixed(banner_rows),     // pinned error banner (0 = none)
-            Constraint::Fixed(1),               // status line (tool/todo/messages)
-            Constraint::Fixed(widget_rows),     // extension widgets (0 = none)
-            Constraint::Fixed(completion_rows), // completion popup (0 = closed)
+            Constraint::Fixed(completion_rows), // completion popup
+            Constraint::Fixed(1),               // upper rule
             Constraint::Fixed(input_rows),      // input editor
-            Constraint::Fixed(1),               // footer (usage)
+            Constraint::Fixed(1),               // lower rule
+            Constraint::Fixed(1),               // status
+            Constraint::Fixed(widget_rows),     // extension widgets
+            Constraint::Fixed(footer_rows),     // temporary controls
         ])
         .split(area);
     Regions {
         header: rects[0],
         body: rects[1],
         banner: rects[2],
-        status: rects[3],
-        widgets: rects[4],
-        completion: rects[5],
-        input: rects[6],
-        footer: rects[7],
+        completion: rects[3],
+        upper_rule: rects[4],
+        input: rects[5],
+        lower_rule: rects[6],
+        status: rects[7],
+        widgets: rects[8],
+        footer: rects[9],
     }
 }
 
@@ -3452,11 +3459,16 @@ impl PiFtuiModel {
         .min(MAX_INPUT_ROWS)
     }
 
+    fn footer_rows(&self) -> u16 {
+        u16::from(self.picker.is_some() || self.scroll_from_tail > 0 || self.web_remote.is_some())
+    }
+
     /// Visible conversation rows given the tracked terminal size.
     fn body_height(&self) -> usize {
         let banner = u16::from(self.error_banner.is_some());
         usize::from(self.term.1.saturating_sub(
             FIXED_CHROME_ROWS
+                + self.footer_rows()
                 + banner
                 + self.input_rows()
                 + self.widget_rows()
@@ -3521,6 +3533,7 @@ impl PiFtuiModel {
             return 0;
         }
         let reserved = FIXED_CHROME_ROWS
+            + self.footer_rows()
             + u16::from(self.error_banner.is_some())
             + self.input_rows()
             + self.widget_rows()
@@ -5348,6 +5361,14 @@ impl PiFtuiModel {
             );
             return;
         }
+        // The copy picker only needs the UI's transcript and stream buffer.
+        // Open it locally without queuing input or interrupting the agent.
+        if clean.eq_ignore_ascii_case("/copy") || clean.eq_ignore_ascii_case("/cp") {
+            self.input.set_text("");
+            self.autocomplete.close();
+            self.route_slash_command_tail(&clean);
+            return;
+        }
         // Side questions and side templates can be requested mid-turn.
         if let Some(question) = strip_command(&clean, "/btw") {
             let question = question.trim().to_string();
@@ -6165,7 +6186,10 @@ impl PiFtuiModel {
             match arg.trim().to_ascii_lowercase().as_str() {
                 "" => {
                     let (items, values): (Vec<_>, Vec<_>) =
-                        copy_choices(&self.transcript).into_iter().take(100).unzip();
+                        copy_choices(&self.transcript, &self.streaming)
+                            .into_iter()
+                            .take(100)
+                            .unzip();
                     if items.is_empty() {
                         self.push_entry(
                             EntryRole::Error,
@@ -7420,9 +7444,9 @@ impl PiFtuiModel {
                     })
             })
             .unwrap_or_default();
-        let lines: Vec<String> = content
+        let lines: Vec<_> = content
             .lines()
-            .map(|line| sanitize(line).into_owned())
+            .map(|line| self.widget_line(&key, line))
             .collect();
         if lines.is_empty() {
             self.ext_widgets.remove(&key);
@@ -7431,7 +7455,7 @@ impl PiFtuiModel {
         }
     }
 
-    /// Rows the widgets take above the editor: each widget's lines, cut at
+    /// Rows the widgets take below the editor: each widget's lines, cut at
     /// [`EXT_WIDGET_MAX_LINES`] plus a marker row, and no more than a
     /// quarter of the terminal. A picker owns the screen while it is open.
     fn widget_rows(&self) -> u16 {
@@ -7446,18 +7470,53 @@ impl PiFtuiModel {
         u16::try_from(rows.min(usize::from(self.term.1 / 4))).unwrap_or(u16::MAX)
     }
 
+    /// Only the usage board can request foreground colors. Convert SGR to
+    /// native spans at ingestion so controls never reach the frame or web view.
+    fn widget_line(&self, key: &str, line: &str) -> ftui::text::Line<'static> {
+        use ftui::render::sanitize::sanitize_sgr_only;
+        use ftui::text::{Line, Span};
+
+        if key != "rpi-usage-board" || !line.contains('\x1b') {
+            return Line::raw(sanitize(line).into_owned());
+        }
+        let clean = sanitize_sgr_only(line);
+        let mut parts = clean.split("\x1b[");
+        let mut out = Line::raw(parts.next().unwrap_or_default().to_owned());
+        let mut color = None;
+        for part in parts {
+            let Some((code, text)) = part.split_once('m') else {
+                continue;
+            };
+            color = match code {
+                "" | "0" | "39" => None,
+                // xterm-256 colors shared by Pi and code-tools/statusline.
+                "38;5;108" => Some(ftui::PackedRgba::rgb(135, 175, 135)),
+                "38;5;179" => Some(ftui::PackedRgba::rgb(215, 175, 95)),
+                "38;5;167" => Some(ftui::PackedRgba::rgb(215, 95, 95)),
+                "31" => Some(self.palette.error),
+                "32" => Some(ftui::PackedRgba::rgb(40, 170, 100)),
+                "33" => Some(self.palette.warning),
+                "90" => Some(self.palette.muted),
+                _ => color,
+            };
+            if !text.is_empty() {
+                let span = match color {
+                    Some(fg) => Span::styled(text.to_owned(), ftui::Style::new().fg(fg)),
+                    None => Span::raw(text.to_owned()),
+                };
+                out.push_span(span);
+            }
+        }
+        out
+    }
+
     /// The widgets in key order, each cut at [`EXT_WIDGET_MAX_LINES`] with a
     /// marker as OMP cuts it, and the whole set cut to `rows` the same way.
     fn widget_text(&self, rows: u16) -> Text<'_> {
         let muted = ftui::Style::new().dim().fg(self.palette.muted);
         let mut lines = Vec::new();
         for widget in self.ext_widgets.values() {
-            lines.extend(
-                widget
-                    .iter()
-                    .take(EXT_WIDGET_MAX_LINES)
-                    .map(|line| ftui::text::Line::raw(line.as_str())),
-            );
+            lines.extend(widget.iter().take(EXT_WIDGET_MAX_LINES).cloned());
             if widget.len() > EXT_WIDGET_MAX_LINES {
                 lines.push(ftui::text::Line::styled("... (widget truncated)", muted));
             }
@@ -9877,6 +9936,7 @@ impl PiFtuiModel {
             u16::from(self.error_banner.is_some()),
             self.widget_rows(),
             self.completion_rows(),
+            self.footer_rows(),
         );
 
         // Header: identity + agent state.
@@ -9890,11 +9950,19 @@ impl PiFtuiModel {
             )
         };
         let header_style = ftui::Style::new().bold().fg(self.palette.accent);
-        Paragraph::new(Text::from_lines([ftui::text::Line::styled(
-            header,
-            header_style,
-        )]))
-        .render(regions.header, frame);
+        let mut title = ftui::text::Line::styled(header, header_style);
+        if pending_browser == 0
+            && let Some(usage) = &self.usage_line
+        {
+            if scope.is_some_and(|scope| scope.is_sensitive(usage)) {
+                self.hide_web_region(regions.header);
+            }
+            title.push_span(ftui::text::Span::styled(
+                format!("  ·  {usage}"),
+                ftui::Style::new().fg(self.palette.muted),
+            ));
+        }
+        Paragraph::new(Text::from_lines([title])).render(regions.header, frame);
 
         // Modal picker takes over the conversation body while open.
         if let Some(picker) = &self.picker {
@@ -10013,21 +10081,29 @@ impl PiFtuiModel {
                 .as_ref()
                 .map_or_else(String::new, |todo| format!("todo {todo}"))
         };
-        // The powerline (OMP-ADOPT bd-cv653.9.4) fills the rest of the row:
-        // model, thinking, mode, path, VCS, context, cost.
-        let powerline = self
+        let status_segments = self
             .status_snapshot
             .as_ref()
-            .map_or_else(String::new, |snapshot| {
+            .map_or_else(Vec::new, |snapshot| {
                 let used = if status_line.is_empty() {
                     0
                 } else {
                     display_width(&status_line) + 2
                 };
-                render_powerline(
-                    snapshot,
-                    usize::from(regions.status.width).saturating_sub(used),
-                )
+                let width = usize::from(regions.status.width).saturating_sub(used);
+                if std::env::var("RPI_STATUS_STYLE").as_deref() == Ok("powerline") {
+                    let line = render_powerline(snapshot, width);
+                    if line.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ftui::text::Span::styled(
+                            line,
+                            ftui::Style::new().fg(self.palette.accent),
+                        )]
+                    }
+                } else {
+                    render_compact_status(snapshot, width, &self.palette)
+                }
             });
         if scope.is_some_and(|scope| {
             scope.is_sensitive(&status_line)
@@ -10046,7 +10122,7 @@ impl PiFtuiModel {
         }) {
             self.hide_web_region(regions.status);
         }
-        if !status_line.is_empty() || !powerline.is_empty() {
+        if !status_line.is_empty() || !status_segments.is_empty() {
             let status_style = if self.state == AgentUiState::Working || self.busy.is_some() {
                 ftui::Style::new().fg(self.palette.warning)
             } else {
@@ -10056,26 +10132,42 @@ impl PiFtuiModel {
             if !status_line.is_empty() {
                 spans.push(ftui::text::Span::styled(status_line, status_style));
             }
-            if !powerline.is_empty() {
+            if !status_segments.is_empty() {
                 if !spans.is_empty() {
                     spans.push(ftui::text::Span::raw(String::from("  ")));
                 }
-                spans.push(ftui::text::Span::styled(
-                    powerline,
-                    ftui::Style::new().fg(self.palette.accent),
-                ));
+                spans.extend(status_segments);
             }
             Paragraph::new(Text::from_lines([ftui::text::Line::from_spans(spans)]))
                 .render(regions.status, frame);
         }
 
-        // Extension widgets, between the status line and the editor.
+        // Draw both rules independently of extensions and editor wrapping.
+        for rule in [regions.upper_rule, regions.lower_rule] {
+            Paragraph::new(Text::from_lines([ftui::text::Line::styled(
+                "─".repeat(usize::from(rule.width)),
+                ftui::Style::new().fg(self.palette.muted),
+            )]))
+            .render(rule, frame);
+        }
+
+        // Extension widgets follow the model status below the editor.
         if regions.widgets.height > 0 {
             if scope.is_some_and(|scope| {
                 self.ext_widgets.values().any(|lines| {
-                    lines.iter().map(String::len).sum::<usize>()
+                    lines
+                        .iter()
+                        .flat_map(|line| line.spans())
+                        .map(|s| s.content.len())
+                        .sum::<usize>()
                         > crate::web_remote::bridge::MAX_FRAME_BYTES
-                        || scope.is_sensitive(&lines.join("\n"))
+                        || scope.is_sensitive(
+                            &lines
+                                .iter()
+                                .map(ftui::text::Line::to_plain_text)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
                 })
             }) {
                 self.hide_web_region(regions.widgets);
@@ -10110,13 +10202,14 @@ impl PiFtuiModel {
             .render(regions.input, frame);
         }
 
-        // Footer: scroll indicator wins; otherwise last-turn usage stats.
+        // Only temporary controls need a row below the panels.
+        if regions.footer.height == 0 {
+            return;
+        }
         let mut footer = if from_tail > 0 {
             format!("[{from_tail} lines up] End to follow")
-        } else if let Some(usage) = &self.usage_line {
-            usage.clone()
         } else {
-            String::from("pi")
+            String::new()
         };
         if let Some(web) = &self.web_remote {
             if let Some(notice) = &web.notice {
@@ -12628,6 +12721,10 @@ pub(crate) async fn run_set_model_command(
         None => handle.set_model(provider, model).await,
     };
     let selected = result.is_ok();
+    // An explicit level from `/model id:level` wins over the saved one.
+    if selected && thinking.is_none() {
+        Box::pin(restore_thinking(handle, agent_tx)).await;
+    }
     let msg = match result {
         Ok(()) => {
             // The registry resolves the canonical entry, whose name the
@@ -13403,6 +13500,52 @@ fn run_fast_command(
     )
 }
 
+/// One atomic preference per provider/model so concurrent terminals using
+/// different models never overwrite each other's choices. Model IDs can
+/// contain slashes and must not become filesystem paths.
+fn thinking_preference_path(handle: &crate::sdk::AgentSessionHandle) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let (provider, model) = handle.model();
+    let id = Sha256::digest(format!("{provider}\0{model}").as_bytes());
+    crate::config::Config::global_dir()
+        .join("thinking-levels")
+        .join(crate::package_manager::hex_encode(&id))
+}
+
+fn remember_thinking(handle: &crate::sdk::AgentSessionHandle, agent_tx: &Sender<PiMsg>) {
+    let save = || -> std::io::Result<()> {
+        use std::io::Write;
+        let path = thinking_preference_path(handle);
+        let dir = path.parent().expect("preference file has a directory");
+        std::fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(temp, "{}", handle.thinking_level().unwrap_or_default())?;
+        temp.persist(&path).map_err(|err| err.error)?;
+        Ok(())
+    };
+    if let Err(error) = save() {
+        let _ = agent_tx.send(PiMsg::System(format!(
+            "Could not save thinking preference: {error}"
+        )));
+    }
+}
+
+async fn restore_thinking(handle: &mut crate::sdk::AgentSessionHandle, agent_tx: &Sender<PiMsg>) {
+    let Ok(saved) = std::fs::read_to_string(thinking_preference_path(handle)) else {
+        return;
+    };
+    let Ok(level) = saved.trim().parse::<crate::model::ThinkingLevel>() else {
+        return;
+    };
+    if handle.thinking_level().unwrap_or_default() != level
+        && let Err(error) = handle.set_thinking_level(level).await
+    {
+        let _ = agent_tx.send(PiMsg::System(format!(
+            "Could not restore thinking preference: {error}"
+        )));
+    }
+}
+
 /// Fixed reasoning has no configurable effort; the internal Off sentinel
 /// only omits the wire parameter and must not appear as disabled reasoning.
 fn thinking_level_label(
@@ -13437,6 +13580,7 @@ pub(crate) async fn run_set_thinking_command(
         Some(level) => match handle.set_thinking_level(level).await {
             Ok(()) => {
                 selected = true;
+                remember_thinking(handle, agent_tx);
                 let label = thinking_level_label(handle, handle.thinking_level());
                 PiMsg::System(format!("Thinking level: {label}"))
             }
@@ -13575,6 +13719,74 @@ async fn send_status_snapshot(
             .as_ref()
             .map(crate::approval::ApprovalState::mode),
     });
+}
+
+/// The compact status row keeps model and context first; optional details
+/// drop before they can wrap into the prompt. Colors come from the active theme.
+fn render_compact_status(
+    snapshot: &crate::interactive::FtuiStatusSnapshot,
+    width: usize,
+    palette: &FtuiPalette,
+) -> Vec<ftui::text::Span<'static>> {
+    use ftui::text::wrap::truncate_with_ellipsis;
+
+    const SEP: &str = " │ ";
+    let mut spans = Vec::new();
+    let mut remaining = width;
+    let mut push = |text: String, style: ftui::Style| {
+        let sep = if spans.is_empty() { 0 } else { 3 };
+        let needed = display_width(&text) + sep;
+        if !text.is_empty() && needed <= remaining {
+            if sep != 0 {
+                spans.push(ftui::text::Span::styled(
+                    SEP,
+                    ftui::Style::new().dim().fg(palette.muted),
+                ));
+            }
+            spans.push(ftui::text::Span::styled(text, style));
+            remaining -= needed;
+        }
+    };
+
+    let context = format!("CTX {}%", snapshot.context_pct);
+    let model = sanitize(&snapshot.model);
+    let effort = sanitize(snapshot.thinking.as_deref().unwrap_or("")).to_uppercase();
+    let model_and_effort = if effort.is_empty() || effort == "OFF" {
+        model.into_owned()
+    } else {
+        format!("{model} · {effort}")
+    };
+    let model_width = if width >= display_width(&context) + 11 {
+        width - display_width(&context) - 3
+    } else {
+        width
+    };
+    if model_width > 0 {
+        push(
+            truncate_with_ellipsis(&model_and_effort, model_width, "…"),
+            ftui::Style::new().bold().fg(palette.accent),
+        );
+    }
+    let ctx_style = if snapshot.context_pct >= 80 {
+        ftui::Style::new().fg(palette.error)
+    } else if snapshot.context_pct >= 50 {
+        ftui::Style::new().fg(palette.warning)
+    } else {
+        ftui::Style::new()
+    };
+    push(context, ctx_style);
+    if !snapshot.mode.eq_ignore_ascii_case("act") {
+        push(
+            sanitize(&snapshot.mode).to_uppercase(),
+            ftui::Style::new().fg(palette.warning),
+        );
+    }
+    let muted = ftui::Style::new().fg(palette.muted);
+    push(sanitize(&snapshot.cwd).into_owned(), muted);
+    if let Some(branch) = &snapshot.vcs {
+        push(sanitize(branch).into_owned(), muted);
+    }
+    spans
 }
 
 /// The powerline for the FTUI status row, fitted to `width` cells; segments
@@ -13806,6 +14018,9 @@ async fn run_cycle_thinking_command(
 ) -> bool {
     let result = handle.cycle_thinking_level().await;
     let selected = matches!(&result, Ok(Some(_)));
+    if selected {
+        remember_thinking(handle, agent_tx);
+    }
     let msg = match result {
         Ok(Some(level)) => PiMsg::System(format!("Thinking level: {level}")),
         Ok(None) => PiMsg::System(String::from(
@@ -15103,6 +15318,13 @@ pub fn run(
     let web_privacy_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let driver_web_privacy_ready = Arc::clone(&web_privacy_ready);
     let prewalk_requested = session_options.prewalk.is_some();
+    let restore_preference = !prewalk_requested
+        && session_options.session_path.is_none()
+        && session_options.thinking.is_none()
+        && !session_options.model.as_deref().is_some_and(|spec| {
+            spec.rsplit_once(':')
+                .is_some_and(|(_, level)| level.parse::<crate::model::ThinkingLevel>().is_ok())
+        });
     let driver_btw_client = btw_client.clone();
     let mut cycle_is_scoped = !cycle_models.is_empty();
     let mut cycle_models = if cycle_models.is_empty() {
@@ -15278,6 +15500,9 @@ pub fn run(
                     &bash_cwd,
                     &agent_tx,
                 );
+                if restore_preference {
+                    Box::pin(restore_thinking(&mut handle, &agent_tx)).await;
+                }
                 send_conversation_reset(&handle, &agent_tx, "pi interactive stack").await;
                 if let Some(ext_err) = startup_extension_error {
                     let _ = agent_tx.send(PiMsg::AgentError(ext_err));
@@ -16223,6 +16448,9 @@ pub fn run(
     } else {
         ftui::App::fullscreen(model)
     }
+    // Fullscreen defaults to mouse capture; apply the opt-out to the runtime
+    // as well as to the model and the outer terminal guard.
+    .with_mouse_enabled(!disable_mouse_capture)
     // Present every frame, however late (see `FRAME_BUDGET`).
     .with_budget(frame_budget());
     // Divert tracing output away from the terminal while the TUI owns it
@@ -16240,13 +16468,7 @@ pub fn run(
         &terminal_failure,
         &turn_abort,
         &turn_control,
-        |app| {
-            if disable_mouse_capture {
-                app.run()
-            } else {
-                app.with_mouse().run()
-            }
-        },
+        |app| app.run(),
     );
     drop(log_guard);
     drop(web_server);
@@ -18977,16 +19199,16 @@ mod tests {
     #[test]
     fn mouse_clicks_follow_wrapping_graphemes_and_the_scrolled_editor_viewport() {
         for (text, width, click, logical, caret) in [
-            ("aaaa bbbb cccc", 10, (2, 10), (0, 12), (2, 10)),
-            ("界界x", 4, (1, 9), (0, 0), (0, 9)),
-            ("界界x", 4, (3, 9), (0, 1), (2, 9)),
-            ("界界", 4, (3, 10), (0, 2), (0, 10)),
+            ("aaaa bbbb cccc", 10, (2, 9), (0, 12), (2, 9)),
+            ("界界x", 4, (1, 8), (0, 0), (0, 8)),
+            ("界界x", 4, (3, 8), (0, 1), (2, 8)),
+            ("界界", 4, (3, 9), (0, 2), (0, 9)),
             (
                 "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven",
                 20,
-                (2, 6),
+                (2, 5),
                 (3, 2),
-                (2, 6),
+                (2, 5),
             ),
         ] {
             // Independent presses must not turn into timed double clicks.
@@ -19025,10 +19247,10 @@ mod tests {
             let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
             sim.init();
             let before = sim.model().input.cursor();
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
             assert_eq!(sim.model().input.cursor(), before, "before first paint");
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
             let before = sim.model().input.cursor();
             assert_eq!((before.line, before.grapheme), (0, 2));
 
@@ -19042,8 +19264,8 @@ mod tests {
                 sim.send(PiFtuiMsg::Resumed);
                 (20, 12)
             };
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 10));
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 9));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 8));
             assert_eq!(sim.model().input.cursor(), before, "stale viewport");
             assert!(sim.model().input.selection().is_none());
 
@@ -19051,7 +19273,7 @@ mod tests {
             sim.inject_event(mouse(
                 MouseEventKind::Down(MouseButton::Left),
                 1,
-                height - 2,
+                height - 3,
             ));
             let before = sim.model().input.cursor();
             assert_eq!((before.line, before.grapheme), (1, 1));
@@ -19059,7 +19281,7 @@ mod tests {
             sim.inject_event(mouse(
                 MouseEventKind::Drag(MouseButton::Left),
                 4,
-                height - 2,
+                height - 3,
             ));
             assert_eq!(sim.model().input.cursor(), before, "press outside editor");
             assert!(sim.model().input.selection().is_none());
@@ -19076,8 +19298,8 @@ mod tests {
             sim.init();
             let _ = frame_with_cursor(sim.model(), 20, frame_height);
             let before = sim.model().input.cursor();
-            let first_row = terminal_height - 3;
-            let second_row = terminal_height - 2;
+            let first_row = terminal_height - 4;
+            let second_row = terminal_height - 3;
             sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, first_row));
             assert_eq!(sim.model().input.cursor(), before, "unknown physical size");
 
@@ -19134,7 +19356,7 @@ mod tests {
             assert_eq!((cursor.line, cursor.grapheme), (0, 1));
             assert_eq!(
                 frame_with_cursor(sim.model(), 20, grown_height).1,
-                Some((1, grown_height - 3))
+                Some((1, grown_height - 4))
             );
             assert_eq!(sim.model().input.text(), "first\nsecond");
         }
@@ -19152,7 +19374,7 @@ mod tests {
                 );
                 sim.init();
                 let _ = frame_with_cursor(sim.model(), 20, 12);
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
                 let before = sim.model().input.cursor();
                 match owner {
                     "settings" => {
@@ -19176,9 +19398,9 @@ mod tests {
                 assert!(!sim.model().editor_mouse_active(), "{owner}");
                 let _ = frame_with_cursor(sim.model(), 20, 12);
                 if blocked_mouse {
-                    sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 9));
-                    sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 10));
-                    sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 10));
+                    sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 8));
+                    sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 9));
+                    sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 9));
                     assert_eq!(sim.model().input.cursor(), before, "{owner}");
                 }
                 match owner {
@@ -19205,7 +19427,7 @@ mod tests {
                 }
                 assert!(sim.model().editor_mouse_active(), "{owner}");
                 let _ = frame_with_cursor(sim.model(), 20, 12);
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 10));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 9));
                 assert_eq!(sim.model().input.cursor(), before, "{owner}");
                 assert!(sim.model().input.selection().is_none(), "{owner}");
                 assert_eq!(sim.model().input.text(), "first\nsecond");
@@ -19231,13 +19453,13 @@ mod tests {
             let _ = frame_with_cursor(sim.model(), 30, 12);
             let before = sim.model().input.cursor();
             if !enabled {
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 10));
-                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 10));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 9));
+                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 9));
             }
-            sim.inject_event(mouse(MouseEventKind::ScrollUp, 2, 9));
+            sim.inject_event(mouse(MouseEventKind::ScrollUp, 2, 8));
             assert_eq!(sim.model().scroll_from_tail, if enabled { 3 } else { 0 });
-            sim.inject_event(mouse(MouseEventKind::ScrollDown, 2, 9));
+            sim.inject_event(mouse(MouseEventKind::ScrollDown, 2, 8));
             assert_eq!(sim.model().scroll_from_tail, 0);
             assert_eq!(sim.model().input.cursor(), before);
             assert!(sim.model().input.selection().is_none());
@@ -19260,7 +19482,7 @@ mod tests {
                 sim.init();
                 sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 9));
                 if card == "ask" {
                     sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
                         "mouse-answer",
@@ -19277,13 +19499,13 @@ mod tests {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
                 let before = sim.model().input.cursor();
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 8));
                 assert_eq!(sim.model().input.cursor(), before, "{card}: {draft:?}");
                 assert!(sim.model().input.selection().is_none());
 
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 9));
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 10));
-                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 10));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
+                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
                 assert_eq!(
                     sim.model().input.selected_text().as_deref(),
                     Some("irst\nsec")
@@ -19313,23 +19535,23 @@ mod tests {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
             }
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
             sim.send(PiFtuiMsg::Agent(PiMsg::LoginPending {
                 provider,
                 accepts_empty_input: false,
             }));
             let restored_cursor = sim.model().input.cursor();
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 10));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
             assert_eq!(sim.model().input.cursor(), restored_cursor);
             assert!(sim.model().input.selection().is_none());
             if sim.model().input.is_empty() {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
             }
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 9));
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 10));
-            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 10));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
+            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
             type_str(&mut sim, "X");
             assert_eq!(sim.model().input.text(), "fXond");
         }
@@ -19455,8 +19677,8 @@ mod tests {
             assert_eq!(sim.model().input_rows(), 2, "{modifiers:?}");
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[9..11], &["Hello world", ""], "{modifiers:?}");
-            assert_eq!(cursor, Some((0, 10)), "{modifiers:?}");
+            assert_eq!(&rows[8..10], &["Hello world", ""], "{modifiers:?}");
+            assert_eq!(cursor, Some((0, 9)), "{modifiers:?}");
 
             // Windows and enhanced Linux key protocols can emit releases.
             sim.inject_event(Event::Key(KeyEvent {
@@ -19474,14 +19696,14 @@ mod tests {
             assert_eq!(sim.model().input_rows(), 3);
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[8..11], &["Hello world", "", ""]);
-            assert_eq!(cursor, Some((0, 10)));
+            assert_eq!(&rows[7..10], &["Hello world", "", ""]);
+            assert_eq!(cursor, Some((0, 9)));
 
             type_str(&mut sim, "asd");
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[8..11], &["Hello world", "", "asd"]);
-            assert_eq!(cursor, Some((3, 10)));
+            assert_eq!(&rows[7..10], &["Hello world", "", "asd"]);
+            assert_eq!(cursor, Some((3, 9)));
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
             assert_eq!(
                 submit_rx.try_recv().expect("multiline prompt submitted"),
@@ -19514,8 +19736,8 @@ mod tests {
         sim.inject_event(key(KeyCode::Char('n'), Modifiers::CTRL));
         let (frame, cursor) = frame_with_cursor(sim.model(), 30, 10);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[7..9], &["first", ""]);
-        assert_eq!(cursor, Some((0, 8)));
+        assert_eq!(&rows[6..8], &["first", ""]);
+        assert_eq!(cursor, Some((0, 7)));
         assert!(submit_rx.try_recv().is_err());
         type_str(&mut sim, "second");
         sim.inject_event(key(KeyCode::Enter, Modifiers::CTRL));
@@ -19553,7 +19775,7 @@ mod tests {
                 sim.inject_event(key(KeyCode::Char('j'), Modifiers::CTRL));
                 type_str(&mut sim, "safe");
                 let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-                assert_eq!(cursor, Some((4, 10)));
+                assert_eq!(cursor, Some((4, 9)));
                 sim.inject_event(key(KeyCode::Char('r'), Modifiers::CTRL));
                 assert_eq!(
                     submit_rx.try_recv().expect("configured submit"),
@@ -19708,8 +19930,8 @@ mod tests {
         assert_eq!(sim.model().input_rows(), MAX_INPUT_ROWS);
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[6..11], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(&rows[5..10], &["second", "third", "fourth", "fifth", ""]);
+        assert_eq!(cursor, Some((0, 9)));
 
         // Six logical lines become five: the viewport's height stays capped,
         // but it must reveal the first line instead of keeping a blank tail.
@@ -19718,16 +19940,16 @@ mod tests {
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
         assert_eq!(
-            &rows[6..11],
+            &rows[5..10],
             &["first", "second", "third", "fourth", "fifth"]
         );
-        assert_eq!(cursor, Some((5, 10)));
+        assert_eq!(cursor, Some((5, 9)));
 
         sim.model_mut().input.undo();
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[6..11], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(&rows[5..10], &["second", "third", "fourth", "fifth", ""]);
+        assert_eq!(cursor, Some((0, 9)));
     }
 
     #[test]
@@ -19747,16 +19969,16 @@ mod tests {
         assert_eq!(sim.model().input_rows(), 2);
         let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[9..11], &["aaaa bbbb", "cccc"]);
-        assert_eq!(cursor, Some((4, 10)));
+        assert_eq!(&rows[8..10], &["aaaa bbbb", "cccc"]);
+        assert_eq!(cursor, Some((4, 9)));
         assert_eq!(sim.model().input.text(), "aaaa bbbb cccc");
 
         // A wider frame must use its own width even before Resize reaches
         // the model. The old wrapped anchor cannot hide the first words.
         let (frame, cursor) = frame_with_cursor(sim.model(), 30, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(rows[10], "aaaa bbbb cccc");
-        assert_eq!(cursor, Some((14, 10)));
+        assert_eq!(rows[9], "aaaa bbbb cccc");
+        assert_eq!(cursor, Some((14, 9)));
         assert_eq!(sim.model().input.cursor().line, 0);
 
         sim.inject_event(Event::Resize {
@@ -19766,8 +19988,8 @@ mod tests {
         sim.inject_event(key(KeyCode::Enter, Modifiers::SHIFT));
         let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[8..11], &["aaaa bbbb", "cccc", ""]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(&rows[7..10], &["aaaa bbbb", "cccc", ""]);
+        assert_eq!(cursor, Some((0, 9)));
         assert_eq!(sim.model().input.text(), "aaaa bbbb cccc\n");
     }
 
@@ -19788,16 +20010,16 @@ mod tests {
         let editor_rows: Vec<_> = frame
             .lines()
             .rev()
-            .skip(1)
+            .skip(2)
             .take(2)
             .map(str::trim_end)
             .collect();
         assert_eq!(editor_rows, ["", "abcdefghij"]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(cursor, Some((0, 9)));
 
         for (code, grapheme, expected_cursor) in [
-            (KeyCode::Up, 0, Some((0, 9))),
-            (KeyCode::Down, 10, Some((0, 10))),
+            (KeyCode::Up, 0, Some((0, 8))),
+            (KeyCode::Down, 10, Some((0, 9))),
         ] {
             sim.inject_event(key(code, Modifiers::empty()));
             assert_eq!(sim.model().input.text(), "abcdefghij");
@@ -19814,15 +20036,15 @@ mod tests {
         let editor_rows: Vec<_> = frame
             .lines()
             .rev()
-            .skip(1)
+            .skip(2)
             .take(2)
             .map(str::trim_end)
             .collect();
         assert_eq!(editor_rows, ["", "abcdefghij"]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(cursor, Some((0, 9)));
         type_str(&mut sim, "x");
         let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((1, 10)));
+        assert_eq!(cursor, Some((1, 9)));
         assert!(submit_rx.try_recv().is_err());
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -19980,10 +20202,9 @@ mod tests {
         );
     }
 
-    /// gh #214 under OMP direction: the default stack's status row carries the
-    /// powerline, and its model segment is the display name, not provider/id.
+    /// The status row uses the catalog display name, not the provider/id.
     #[test]
-    fn status_row_shows_the_powerline_with_the_model_display_name() {
+    fn status_row_shows_model_display_name_and_context() {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model);
         sim.init();
@@ -20001,8 +20222,29 @@ mod tests {
         let rendered = buffer_text(sim.capture_frame(100, 8), 100, 8);
         assert!(rendered.contains("DeepSeek V4 Pro"), "{rendered}");
         assert!(!rendered.contains("deepseek/"), "{rendered}");
-        assert!(rendered.contains("ACT"), "{rendered}");
-        assert!(rendered.contains("ctx: 42%"), "{rendered}");
+        assert!(rendered.contains("HIGH"), "{rendered}");
+        assert!(rendered.contains("CTX 42%"), "{rendered}");
+        assert!(!rendered.contains("ACT"), "{rendered}");
+        assert!(!rendered.contains(''), "{rendered}");
+    }
+
+    #[test]
+    fn compact_status_fits_and_keeps_context_before_optional_details() {
+        let snapshot = crate::interactive::FtuiStatusSnapshot {
+            model: "Long 模型 Name".repeat(4),
+            thinking: Some(String::from("high")),
+            mode: String::from("act"),
+            cwd: String::from("~/a/very/long/project/path"),
+            context_pct: 65,
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        for width in 0..=100 {
+            let spans = render_compact_status(&snapshot, width, &FtuiPalette::default());
+            assert!(spans.iter().map(ftui::text::Span::width).sum::<usize>() <= width);
+            if width >= 40 {
+                assert!(spans.iter().any(|span| span.as_str() == "CTX 65%"));
+            }
+        }
     }
 
     #[test]
@@ -20968,7 +21210,7 @@ mod tests {
 
         // Newest first: the last reply's code blocks (last first), the
         // reply itself, then the older reply. Blank replies are skipped.
-        let rows: Vec<String> = copy_choices(&sim.model().transcript)
+        let rows: Vec<String> = copy_choices(&sim.model().transcript, "")
             .into_iter()
             .map(|(row, _)| row)
             .collect();
@@ -21013,6 +21255,29 @@ mod tests {
             outcome.contains("lipboard"),
             "unexpected copy outcome: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn mid_turn_copy_offers_current_text_without_submitting_or_interrupting() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx).with_submit_channel(submit_tx));
+        sim.init();
+        sim.model_mut()
+            .push_entry(EntryRole::Assistant, String::from("Earlier reply"));
+        sim.model_mut().state = AgentUiState::Working;
+        sim.model_mut().streaming = String::from("Partial reply\nsecond line");
+        type_str(&mut sim, "/copy");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+
+        let model = sim.model();
+        let picker = model.picker.as_ref().expect("copy picker is open");
+        assert_eq!(picker.items[0], "reply (in progress): Partial reply");
+        assert_eq!(picker.values[0], "Partial reply\nsecond line");
+        assert_eq!(picker.values[1], "Earlier reply");
+        assert_eq!(model.streaming, "Partial reply\nsecond line");
+        assert!(model.state == AgentUiState::Working);
+        assert!(submit_rx.try_recv().is_err());
     }
 
     #[test]
@@ -22769,7 +23034,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_status_then_responding_then_usage_footer() {
+    fn thinking_status_then_responding_then_usage_header() {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model);
         sim.init();
@@ -22801,7 +23066,7 @@ mod tests {
         let rendered = buffer_text(sim.capture_frame(44, 8), 44, 8);
         assert!(
             rendered.contains("tokens 120↑ 45↓ · total 165"),
-            "missing usage footer: {rendered:?}"
+            "missing usage header: {rendered:?}"
         );
         assert!(sim.model().thinking.is_empty(), "thinking not cleared");
     }
@@ -24945,11 +25210,31 @@ mod tests {
         assert_eq!(added[0].role, EntryRole::System);
     }
 
+    #[test]
+    fn usage_ansi_is_color_only_and_plain_text_stays_searchable() {
+        let (_tx, model) = new_model();
+        let input = "5h \x1b[38;5;108m█░░░░ 16%\x1b[0m │ 7d \x1b[38;5;167m████░ 80%\x1b[0m\x1b[2J\x1b]0;fake\x07";
+        let line = model.widget_line("rpi-usage-board", input);
+        assert_eq!(line.to_plain_text(), "5h █░░░░ 16% │ 7d ████░ 80%");
+        assert_eq!(
+            line.spans()[1].style,
+            Some(ftui::Style::new().fg(ftui::PackedRgba::rgb(135, 175, 135)))
+        );
+        assert!(line.spans()[2].style.is_none());
+        assert_eq!(
+            line.spans()[3].style,
+            Some(ftui::Style::new().fg(ftui::PackedRgba::rgb(215, 95, 95)))
+        );
+        let other = model.widget_line("other", input);
+        assert_eq!(other.to_plain_text(), line.to_plain_text());
+        assert!(other.spans().iter().all(|span| span.style.is_none()));
+    }
+
     /// `ui.setWidget` (usage meters, plan trackers, MCP server lists) printed
     /// every update as a transcript line here. OMP keeps one widget per key
     /// above the editor.
     #[test]
-    fn widgets_show_above_the_editor_per_key_instead_of_printing() {
+    fn widgets_show_below_the_editor_per_key_instead_of_printing() {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model);
         sim.init();
@@ -32902,8 +33187,8 @@ mod tests {
         assert_eq!(sim.model().completion_rows(), 21, "20 rows + hint");
         assert_eq!(
             sim.model().body_height(),
-            usize::from(MIN_BODY_ROWS_UNDER_COMPLETION) + 2,
-            "30 rows - 3 chrome - 1 editor - 21 popup"
+            usize::from(MIN_BODY_ROWS_UNDER_COMPLETION) + 1,
+            "30 rows - 4 chrome - 1 editor - 21 popup"
         );
         let rendered = buffer_text(sim.capture_frame(100, 30), 100, 30);
         assert!(
@@ -33069,14 +33354,22 @@ mod tests {
     #[test]
     fn layout_reserves_the_completion_rows_above_the_editor() {
         let area = Rect::new(0, 0, 80, 20);
-        let regions = layout_regions(area, 1, 0, 0, 4);
+        let regions = layout_regions(area, 1, 0, 0, 4, 0);
         assert_eq!(regions.completion.height, 4);
         assert_eq!(
             regions.completion.y + regions.completion.height,
-            regions.input.y
+            regions.upper_rule.y
         );
-        assert_eq!(regions.status.y + 1, regions.completion.y);
-        let closed = layout_regions(area, 1, 0, 0, 0);
+        assert_eq!(regions.upper_rule.y + 1, regions.input.y);
+        assert_eq!(regions.input.y + regions.input.height, regions.lower_rule.y);
+        assert_eq!(regions.lower_rule.y + 1, regions.status.y);
+        assert_eq!(regions.status.y + 1, regions.widgets.y);
+        let closed = layout_regions(area, 1, 0, 0, 0, 0);
+        assert_eq!(closed.status.y + closed.status.height, area.height);
+        assert_eq!(closed.footer.height, 0);
+        let scrolling = layout_regions(area, 1, 0, 0, 0, 1);
+        assert_eq!(scrolling.footer.height, 1);
+        assert_eq!(scrolling.body.height + 1, closed.body.height);
         assert_eq!(closed.completion.height, 0);
         assert_eq!(closed.body.height, regions.body.height + 4);
     }
@@ -37328,18 +37621,18 @@ mod tests {
         // The displayed width is authoritative even before a Resize event.
         // This single logical line occupies two rows, so Up must edit it.
         let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 10)));
+        assert_eq!(cursor, Some((7, 9)));
         sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
         assert_eq!(sim.model().input.text(), "abcdefghijklmnopq");
         assert_eq!(sim.model().input.cursor().grapheme, 7);
         assert_eq!(sim.model().history_cursor, None);
         let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 9)));
+        assert_eq!(cursor, Some((7, 8)));
 
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         assert_eq!(sim.model().input.cursor().grapheme, 17);
         let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 10)));
+        assert_eq!(cursor, Some((7, 9)));
 
         // Once the draft really fits on one row, normal history recall and
         // draft restoration still work, including after a width change.
@@ -37375,13 +37668,13 @@ mod tests {
 
         sim.inject_event(key(KeyCode::Char('n'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((8, 9)));
+        assert_eq!(cursor, Some((8, 8)));
         sim.inject_event(key(KeyCode::Char('r'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((10, 9)));
+        assert_eq!(cursor, Some((10, 8)));
         sim.inject_event(key(KeyCode::Char('j'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((8, 10)));
+        assert_eq!(cursor, Some((8, 9)));
         assert_eq!(sim.model().input.text(), "abcdefghij\nklmnopqr");
         assert_eq!(sim.model().history_cursor, None);
 
@@ -37416,12 +37709,12 @@ mod tests {
         let editor_rows: Vec<_> = frame
             .lines()
             .rev()
-            .skip(1)
+            .skip(2)
             .take(3)
             .map(str::trim_end)
             .collect();
         assert_eq!(editor_rows, ["second", "middle", "first"]);
-        assert_eq!(cursor, Some((6, 9)));
+        assert_eq!(cursor, Some((6, 8)));
         assert!(submit_rx.try_recv().is_err());
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));

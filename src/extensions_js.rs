@@ -29605,6 +29605,7 @@ function __pi_build_extension_ui_template(hasUI) {
                 text: value,
             }).catch(() => {});
         },
+        supportsRpiUsageColors: true,
         setWidget: (widgetKey, lines) => {
             if (!hasUI) return;
             const payload = { widgetKey: String(widgetKey === undefined || widgetKey === null ? '' : widgetKey) };
