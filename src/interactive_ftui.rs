@@ -12894,6 +12894,36 @@ pub(crate) async fn run_set_model_command(
     selected
 }
 
+/// A model the user chose with `/model` or the picker: switch, then keep it as
+/// the default for the next launch. A failed save leaves the switch in place.
+async fn run_user_model_switch(
+    handle: &mut crate::sdk::AgentSessionHandle,
+    settings: &mut settings::SettingsController,
+    provider: &str,
+    model: &str,
+    thinking: Option<crate::model::ThinkingLevel>,
+    agent_tx: &Sender<PiMsg>,
+) -> bool {
+    if !run_set_model_command(handle, provider, model, thinking, agent_tx).await {
+        return false;
+    }
+    // An explicit level is this model's preference, as `/think` makes it.
+    if thinking.is_some() {
+        remember_thinking(handle, agent_tx);
+    }
+    // The registry's canonical identity, not the spelling the user typed.
+    let (provider, model) = handle.session().current_model_entry().map_or_else(
+        || (provider.to_string(), model.to_string()),
+        |entry| (entry.model.provider, entry.model.id),
+    );
+    if let Err(err) = settings.save_default_model(&provider, &model) {
+        let _ = agent_tx.send(PiMsg::System(format!(
+            "warning: the model is not saved as the default: {err}"
+        )));
+    }
+    true
+}
+
 async fn run_prewalk_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     action: &str,
@@ -15608,6 +15638,18 @@ pub fn run(
         }
         .to_string(),
     );
+    // The default model is a user preference: the global file (or the explicit
+    // override), whatever the workspace trust.
+    let model_settings_path = if let Some(guard) = &session_options.workspace_trust_guard {
+        settings::settings_destination(guard.config_override(), guard.global_dir(), &bash_cwd, false)
+    } else {
+        settings::settings_destination(
+            crate::config::Config::config_path_override_from_env(&bash_cwd).as_deref(),
+            &crate::config::Config::global_dir(),
+            &bash_cwd,
+            false,
+        )
+    };
     let settings_path = if let Some(guard) = &session_options.workspace_trust_guard {
         settings::settings_destination(
             guard.config_override(),
@@ -15712,7 +15754,8 @@ pub fn run(
                     bridge.request_refresh();
                 }
                 let mut settings_controller =
-                    settings::SettingsController::new(settings_config, settings_path, &handle);
+                    settings::SettingsController::new(settings_config, settings_path, &handle)
+                        .with_model_path(model_settings_path.clone());
                 sync_file_argument_context(&driver_file_arguments, &handle);
                 // Replacements must retain the exact live root set, including
                 // saved roots the SDK restored and later /remove-dir changes.
@@ -15903,7 +15946,10 @@ pub fn run(
                             .await;
                         }
                         Ok(UiCommand::SetModel { provider, model, thinking }) => {
-                            if run_set_model_command(&mut handle, &provider, &model, thinking, &agent_tx).await {
+                            if run_user_model_switch(
+                                &mut handle, &mut settings_controller, &provider, &model,
+                                thinking, &agent_tx,
+                            ).await {
                                 plans.forget_model_restore();
                             }
                         }
@@ -40112,6 +40158,125 @@ mod tests {
             let (gutter, editor) = split_input_region(Rect::new(0, 0, width, 3));
             assert_eq!(gutter.width + editor.width, width);
         }
+    }
+
+    /// A session on one OpenAI model with a second one to switch to. The keys
+    /// are inline, so nothing reads credentials from the real config dir.
+    fn switch_fixture() -> (
+        asupersync::runtime::Runtime,
+        crate::sdk::AgentSessionHandle,
+        tempfile::TempDir,
+        String,
+    ) {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth = crate::auth::AuthStorage::load(dir.path().join("auth.json")).expect("auth");
+        let catalog = crate::models::ModelRegistry::load(&auth, None);
+        let mut entries: Vec<_> = catalog
+            .models()
+            .iter()
+            .filter(|entry| entry.model.provider == "openai")
+            .take(2)
+            .cloned()
+            .collect();
+        for entry in &mut entries {
+            entry.api_key = Some(String::from("fixture-key"));
+        }
+        let (first, second) = (entries[0].model.id.clone(), entries[1].model.id.clone());
+        let registry = crate::models::ModelRegistry::from_entries_for_tests(entries);
+        let agent = crate::agent::Agent::new(
+            Arc::new(crate::providers::openai::OpenAIProvider::new(first)),
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        handle.session_mut().set_model_registry(registry);
+        (runtime, handle, dir, second)
+    }
+
+    #[test]
+    fn choosing_a_model_saves_provider_and_model_and_keeps_other_settings() {
+        for (before, provider_key, model_key, absent) in [
+            (
+                r#"{"theme":"dark","steeringMode":"all","defaultProvider":"a","defaultModel":"b"}"#,
+                "defaultProvider",
+                "defaultModel",
+                ["default_provider", "default_model"],
+            ),
+            (
+                r#"{"theme":"dark","default_provider":"a","default_model":"b"}"#,
+                "default_provider",
+                "default_model",
+                ["defaultProvider", "defaultModel"],
+            ),
+        ] {
+            let (runtime, mut handle, dir, second) = switch_fixture();
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, before).expect("settings");
+            let mut settings =
+                settings::SettingsController::new(crate::config::Config::default(), path.clone(), &handle);
+            let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
+            assert!(runtime.block_on(run_user_model_switch(
+                &mut handle, &mut settings, "openai", &second, None, &agent_tx
+            )));
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved[provider_key], "openai", "{before}");
+            assert_eq!(saved[model_key], second.as_str(), "{before}");
+            assert_eq!(saved["theme"], "dark");
+            assert!(absent.iter().all(|key| saved.get(*key).is_none()), "{saved}");
+            assert_eq!(saved.get("steeringMode").is_some(), before.contains("steering"));
+        }
+    }
+
+    #[test]
+    fn a_failed_model_switch_saves_nothing() {
+        let (runtime, mut handle, dir, _second) = switch_fixture();
+        let path = dir.path().join("settings.json");
+        let mut settings =
+            settings::SettingsController::new(crate::config::Config::default(), path.clone(), &handle);
+        let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
+        let before = handle.model();
+        assert!(!runtime.block_on(run_user_model_switch(
+            &mut handle, &mut settings, "openai", "no-such-model", None, &agent_tx
+        )));
+        assert!(!path.exists(), "nothing is written");
+        assert_eq!(handle.model(), before);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_new_model_and_warns() {
+        let (runtime, mut handle, dir, second) = switch_fixture();
+        // A file where a folder is needed: the settings write cannot succeed.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").expect("file");
+        let mut settings = settings::SettingsController::new(
+            crate::config::Config::default(),
+            blocker.join("settings.json"),
+            &handle,
+        );
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        assert!(runtime.block_on(run_user_model_switch(
+            &mut handle, &mut settings, "openai", &second, None, &agent_tx
+        )));
+        assert_eq!(handle.model().1, second);
+        let warned = agent_rx.try_iter().any(|message| {
+            matches!(&message, PiMsg::System(text) if text.contains("not saved as the default"))
+        });
+        assert!(warned, "a warning is shown");
     }
 }
 

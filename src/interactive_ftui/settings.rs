@@ -326,6 +326,9 @@ fn fallback_on(value: &str) -> FallbackOn {
 pub(super) struct SettingsController {
     config: Config,
     path: PathBuf,
+    /// Where the chosen default model is saved: the user's own file, or the
+    /// explicit override, never a project file.
+    model_path: PathBuf,
     /// Disabling automatic recovery preserves the configured budgets for the
     /// next enable, including an embedder's explicit SessionOptions override.
     retry_policy: RetryPolicy,
@@ -343,9 +346,47 @@ impl SettingsController {
         });
         Self {
             config,
+            model_path: path.clone(),
             path,
             retry_policy,
         }
+    }
+
+    pub(super) fn with_model_path(mut self, path: PathBuf) -> Self {
+        self.model_path = path;
+        self
+    }
+
+    /// Save the model the user chose as the next launch's default. The file
+    /// keeps its own key spelling; the other spelling is removed, since both
+    /// together fail to load.
+    pub(super) fn save_default_model(&mut self, provider: &str, model: &str) -> Result<()> {
+        let snake = std::fs::read_to_string(&self.model_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|value| {
+                let has = |key: &str| value.get(key).is_some();
+                (has("default_provider") || has("default_model"))
+                    && !has("defaultProvider")
+                    && !has("defaultModel")
+            });
+        let (provider_key, model_key, stale_provider, stale_model) = if snake {
+            ("default_provider", "default_model", "defaultProvider", "defaultModel")
+        } else {
+            ("defaultProvider", "defaultModel", "default_provider", "default_model")
+        };
+        Config::patch_settings_to_path(
+            &self.model_path,
+            serde_json::json!({
+                provider_key: provider,
+                model_key: model,
+                stale_provider: null,
+                stale_model: null,
+            }),
+        )?;
+        self.config.default_provider = Some(provider.to_string());
+        self.config.default_model = Some(model.to_string());
+        Ok(())
     }
 
     pub(super) fn snapshot(&self, handle: &AgentSessionHandle) -> SettingsSnapshot {
