@@ -808,20 +808,31 @@ fn read_auth_file_bounded(path: &Path) -> std::io::Result<Option<String>> {
 #[cfg(unix)]
 use crate::platform::read_trusted_symlink_component;
 
+/// Only the final directory is read, locked and synced; parents are walked.
+/// O_PATH needs no list permission, so sandboxes may hide `/home` listings.
+#[cfg(target_os = "linux")]
+fn auth_directory_flags(last: bool) -> rustix::fs::OFlags {
+    let walk = if last {
+        rustix::fs::OFlags::RDONLY
+    } else {
+        rustix::fs::OFlags::PATH
+    };
+    walk | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn auth_directory_flags(_last: bool) -> rustix::fs::OFlags {
+    rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC
+}
+
 #[cfg(unix)]
 fn open_auth_directory_nofollow(path: &Path, create: bool) -> std::io::Result<File> {
     use std::path::Component;
-
-    let descriptor = rustix::fs::open(
-        if path.is_absolute() { "/" } else { "." },
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    let mut directory = File::from(descriptor);
 
     let mut pending = std::collections::VecDeque::new();
     for component in path.components() {
@@ -840,13 +851,19 @@ fn open_auth_directory_nofollow(path: &Path, create: bool) -> std::io::Result<Fi
         }
     }
 
+    let mut directory = File::from(
+        rustix::fs::open(
+            if path.is_absolute() { "/" } else { "." },
+            auth_directory_flags(pending.is_empty()),
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+
     // Bounded trusted-symlink expansion, in the spirit of SYMLOOP_MAX.
     let mut symlink_budget: u8 = 8;
     while let Some(name) = pending.pop_front() {
-        let flags = rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC;
+        let flags = auth_directory_flags(pending.is_empty());
         let child = match rustix::fs::openat(&directory, &name, flags, rustix::fs::Mode::empty()) {
             Ok(child) => child,
             Err(rustix::io::Errno::NOENT) if create => {
@@ -878,7 +895,11 @@ fn open_auth_directory_nofollow(path: &Path, create: bool) -> std::io::Result<Fi
                 }
                 if absolute {
                     directory = File::from(
-                        rustix::fs::open("/", flags, rustix::fs::Mode::empty())
+                        rustix::fs::open(
+                            "/",
+                            auth_directory_flags(pending.is_empty()),
+                            rustix::fs::Mode::empty(),
+                        )
                             .map_err(std::io::Error::from)?,
                     );
                 }
@@ -8967,6 +8988,67 @@ mod tests {
             !redirected_parent.join("auth.json.lock").exists(),
             "the redirected parent must never receive lock state"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_loads_when_a_parent_folder_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let closed = dir.path().join("closed");
+        let agent = closed.join("agent");
+        fs::create_dir_all(&agent).expect("create agent dir");
+        fs::write(
+            agent.join("auth.json"),
+            br#"{"openai":{"type":"api_key","key":"listed-secret"}}"#,
+        )
+        .expect("write auth");
+        // Search permission only: a path can pass through, but not be listed.
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).expect("chmod");
+        let loaded = AuthStorage::load(agent.join("auth.json"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("restore mode");
+        let auth = loaded.expect("auth loads through an unlistable parent");
+        assert_eq!(auth.api_key("openai").as_deref(), Some("listed-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_symlink_in_the_path_is_still_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("agent")).expect("create dirs");
+        symlink(&real, dir.path().join("mid")).expect("middle link");
+        symlink(real.join("agent"), dir.path().join("last")).expect("last link");
+        for path in [dir.path().join("mid").join("agent"), dir.path().join("last")] {
+            for create in [false, true] {
+                assert!(
+                    open_auth_directory_nofollow(&path, create).is_err(),
+                    "{} create={create}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_is_still_created_with_mode_0700() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let nested = dir.path().join("one").join("two");
+        let opened = open_auth_directory_nofollow(&nested, true).expect("create path");
+        assert!(opened.metadata().expect("metadata").is_dir());
+        for path in [dir.path().join("one"), nested] {
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", path.display());
+        }
     }
 
     #[cfg(unix)]
