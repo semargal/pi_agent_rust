@@ -2341,6 +2341,8 @@ pub struct FtuiStatusSnapshot {
     pub vcs: Option<String>,
     /// Last prompt's context use as a percentage of the model's window.
     pub context_pct: u8,
+    /// The model's context window in tokens; 0 when unknown.
+    pub context_window: u32,
     pub cost_usd: f64,
     pub tokens: u64,
     pub session_name: String,

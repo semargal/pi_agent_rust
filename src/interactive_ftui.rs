@@ -9310,6 +9310,14 @@ impl PiFtuiModel {
             && web.privacy_ready.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Extension statuses keyed `header:*` draw in the header row.
+    fn header_statuses(&self) -> impl Iterator<Item = &String> {
+        self.ext_status
+            .iter()
+            .filter(|(key, _)| is_header_status(key))
+            .map(|(_, value)| value)
+    }
+
     fn displayed_editor(&self) -> &TextArea {
         if self.web_editor_available()
             && let Some(web) = &self.web_remote
@@ -10040,17 +10048,25 @@ impl PiFtuiModel {
             )
         };
         let header_style = ftui::Style::new().bold().fg(self.palette.accent);
+        let mut used = display_width(&header);
         let mut title = ftui::text::Line::styled(header, header_style);
-        if pending_browser == 0
-            && let Some(usage) = &self.usage_line
-        {
-            if scope.is_some_and(|scope| scope.is_sensitive(usage)) {
-                self.hide_web_region(regions.header);
+        if pending_browser == 0 {
+            // Usage and `header:` statuses fill what the state text leaves.
+            for extra in self.usage_line.iter().chain(self.header_statuses()) {
+                if scope.is_some_and(|scope| scope.is_sensitive(extra)) {
+                    self.hide_web_region(regions.header);
+                }
+                let room = usize::from(regions.header.width).saturating_sub(used + 5);
+                if room == 0 {
+                    break;
+                }
+                let text = ftui::text::wrap::truncate_with_ellipsis(extra, room, "…");
+                used += 5 + display_width(&text);
+                title.push_span(ftui::text::Span::styled(
+                    format!("  ·  {text}"),
+                    ftui::Style::new().fg(self.palette.muted),
+                ));
             }
-            title.push_span(ftui::text::Span::styled(
-                format!("  ·  {usage}"),
-                ftui::Style::new().fg(self.palette.muted),
-            ));
         }
         Paragraph::new(Text::from_lines([title])).render(regions.header, frame);
 
@@ -10166,10 +10182,11 @@ impl PiFtuiModel {
         } else if let Some(busy) = self.busy_label() {
             let spin = DOTS[self.spinner.current_frame % DOTS.len()];
             format!("{spin} {busy}")
-        } else if !self.ext_status.is_empty() {
+        } else if self.ext_status.keys().any(|key| !is_header_status(key)) {
             self.ext_status
-                .values()
-                .map(String::as_str)
+                .iter()
+                .filter(|(key, _)| !is_header_status(key))
+                .map(|(_, value)| value.as_str())
                 .collect::<Vec<_>>()
                 .join(" · ")
         } else {
@@ -13814,6 +13831,7 @@ async fn send_status_snapshot(
             cwd: home_relative(cwd),
             vcs: crate::interactive::read_vcs_info(cwd),
             context_pct: context_percent(last_prompt, context_window),
+            context_window: context_window.unwrap_or(0),
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
             session_name,
@@ -13832,6 +13850,24 @@ async fn send_status_snapshot(
     });
 }
 
+fn is_header_status(key: &str) -> bool {
+    key.starts_with("header:")
+}
+
+/// A token count as `500K`, `1M` or `1.5M`; decimal, without a trailing `.0`.
+fn compact_token_count(tokens: u32) -> String {
+    let trim = |value: f64, unit: &str| {
+        let text = format!("{value:.1}");
+        format!("{}{unit}", text.trim_end_matches(".0"))
+    };
+    match tokens {
+        1_000_000.. => trim(f64::from(tokens) / 1_000_000.0, "M"),
+        10_000.. => format!("{}K", (tokens + 500) / 1000),
+        1_000.. => trim(f64::from(tokens) / 1000.0, "K"),
+        _ => tokens.to_string(),
+    }
+}
+
 /// The compact status row keeps model and context first; optional details
 /// drop before they can wrap into the prompt. The meter uses the quota palette.
 fn render_compact_status(
@@ -13844,24 +13880,35 @@ fn render_compact_status(
     const SEP: &str = " │ ";
     let mut spans = Vec::new();
     let mut remaining = width;
-    let mut push = |text: String, style: ftui::Style| {
+    // Returns whether the segment fit. `tail` is an extra muted part.
+    let mut push = |text: String, style: ftui::Style, tail: Option<String>| -> bool {
         let sep = if spans.is_empty() { 0 } else { 3 };
-        let needed = display_width(&text) + sep;
-        if !text.is_empty() && needed <= remaining {
-            if sep != 0 {
-                spans.push(ftui::text::Span::styled(
-                    SEP,
-                    ftui::Style::new().dim().fg(palette.muted),
-                ));
-            }
-            spans.push(ftui::text::Span::styled(text, style));
-            remaining -= needed;
+        let tail_width = tail.as_deref().map_or(0, display_width);
+        let needed = display_width(&text) + tail_width + sep;
+        if text.is_empty() || needed > remaining {
+            return false;
         }
+        if sep != 0 {
+            spans.push(ftui::text::Span::styled(
+                SEP,
+                ftui::Style::new().dim().fg(palette.muted),
+            ));
+        }
+        spans.push(ftui::text::Span::styled(text, style));
+        if let Some(tail) = tail {
+            spans.push(ftui::text::Span::styled(
+                tail,
+                ftui::Style::new().fg(palette.muted),
+            ));
+        }
+        remaining -= needed;
+        true
     };
 
     let pct = snapshot.context_pct.min(100);
     // Leave eight cells for the model plus the three-cell separator.
     let mut context = format!("CTX {pct}%");
+    let mut size = None;
     if width >= display_width(&context) + 6 + 11 {
         let filled = (usize::from(pct) * 5 + 50) / 100;
         context = format!(
@@ -13869,7 +13916,13 @@ fn render_compact_status(
             "█".repeat(filled),
             "░".repeat(5 - filled)
         );
+        // The size is the first detail to go once the bar no longer has room.
+        let label = (snapshot.context_window > 0).then(|| {
+            format!(" {}", compact_token_count(snapshot.context_window))
+        });
+        size = label.filter(|label| width >= display_width(&context) + display_width(label) + 6 + 11);
     }
+    let context_width = display_width(&context) + size.as_deref().map_or(0, display_width);
     let model = sanitize(&snapshot.model);
     let effort = sanitize(snapshot.thinking.as_deref().unwrap_or("")).to_uppercase();
     let model_and_effort = if effort.is_empty() || effort == "OFF" {
@@ -13877,15 +13930,16 @@ fn render_compact_status(
     } else {
         format!("{model} · {effort}")
     };
-    let model_width = if width < display_width(&context) {
+    let model_width = if width < context_width {
         width
     } else {
-        width.saturating_sub(display_width(&context) + 3)
+        width.saturating_sub(context_width + 3)
     };
     if model_width > 0 {
         push(
             truncate_with_ellipsis(&model_and_effort, model_width, "…"),
             ftui::Style::new().bold().fg(palette.accent),
+            None,
         );
     }
     // Match the usage board's xterm colors (167, 179, 108).
@@ -13894,17 +13948,23 @@ fn render_compact_status(
         50.. => ftui::PackedRgba::rgb(215, 175, 95),
         _ => ftui::PackedRgba::rgb(135, 175, 135),
     };
-    push(context, ftui::Style::new().fg(color));
+    let size_shown = size.is_some();
+    push(context, ftui::Style::new().fg(color), size);
     if !snapshot.mode.eq_ignore_ascii_case("act") {
         push(
             sanitize(&snapshot.mode).to_uppercase(),
             ftui::Style::new().fg(palette.warning),
+            None,
         );
     }
     let muted = ftui::Style::new().fg(palette.muted);
-    push(sanitize(&snapshot.cwd).into_owned(), muted);
-    if let Some(branch) = &snapshot.vcs {
-        push(sanitize(branch).into_owned(), muted);
+    // Loss order on a narrow row: branch, then cwd, then the size, then the bar.
+    let size_kept = size_shown || snapshot.context_window == 0;
+    if size_kept
+        && push(sanitize(&snapshot.cwd).into_owned(), muted, None)
+        && let Some(branch) = &snapshot.vcs
+    {
+        push(sanitize(branch).into_owned(), muted, None);
     }
     spans
 }
@@ -39737,6 +39797,145 @@ mod tests {
             .join(", ");
         assert!(message.ends_with(&format!("Available: {levels}")), "{message}");
     }
+
+    fn status_text(window: u32, width: usize) -> Vec<String> {
+        let snapshot = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("GPT"),
+            mode: String::from("act"),
+            cwd: String::from("~/dev/infra"),
+            vcs: Some(String::from("main")),
+            context_pct: 42,
+            context_window: window,
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        render_compact_status(&snapshot, width, &FtuiPalette::default())
+            .iter()
+            .map(|span| span.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn context_size_sits_beside_the_bar() {
+        for (window, size) in [
+            (500_000, "500K"),
+            (1_000_000, "1M"),
+            (1_500_000, "1.5M"),
+            (16_384, "16K"),
+        ] {
+            let spans = status_text(window, 80);
+            let at = spans.iter().position(|span| span.contains("42%")).unwrap();
+            assert_eq!(spans[at + 1], format!(" {size}"), "{window}");
+        }
+        let spans = status_text(0, 80);
+        assert!(spans.iter().all(|span| !span.ends_with('K')), "{spans:?}");
+        assert_eq!(spans[2], "CTX ██░░░ 42%");
+        assert_eq!(spans[3], " │ ");
+    }
+
+    #[test]
+    fn status_row_never_overflows_and_loses_details_in_order() {
+        for width in 0..=100 {
+            let spans = status_text(500_000, width);
+            let total: usize = spans.iter().map(|span| display_width(span)).sum();
+            assert!(total <= width, "{width}: {spans:?}");
+            let has = |text: &str| spans.iter().any(|span| span == text);
+            let branch = has("main");
+            let cwd = has("~/dev/infra");
+            let size = has(" 500K");
+            let bar = spans.iter().any(|span| span.contains('█') || span.contains('░'));
+            assert!(!branch || cwd, "{width}: branch outlived cwd");
+            assert!(!cwd || size, "{width}: cwd outlived the size");
+            assert!(!size || bar, "{width}: size outlived the bar");
+            if width >= 7 {
+                assert!(spans.iter().any(|span| span.contains("42%")), "{width}");
+            }
+        }
+        assert!(status_text(500_000, 100).iter().any(|span| span == "main"));
+    }
+
+    fn set_status(sim: &mut ProgramSimulator<PiFtuiModel>, key: &str, text: &str) {
+        send_ui_effect(
+            sim,
+            "setStatus",
+            serde_json::json!({"statusKey": key, "statusText": text}),
+        );
+    }
+
+    #[test]
+    fn header_status_is_in_the_header_row_and_not_the_status_row() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        set_status(&mut sim, "header:usage", "24h ↑14.0k ↓304");
+        set_status(&mut sim, "git", "main clean");
+        let rendered = buffer_text(sim.capture_frame(80, 10), 80, 10);
+        let rows: Vec<_> = rendered.lines().collect();
+        assert!(rows[0].starts_with("pi · ready"), "{rendered}");
+        assert!(rows[0].contains("  ·  24h ↑14.0k ↓304"), "{rendered}");
+        assert_eq!(rendered.matches("24h").count(), 1, "{rendered}");
+        let status = rows.iter().find(|row| row.contains("main clean")).unwrap();
+        assert!(!status.contains("24h"), "{status}");
+        // A narrow header keeps the state text and cuts the status cleanly.
+        let rendered = buffer_text(sim.capture_frame(20, 10), 20, 10);
+        let first = rendered.lines().next().unwrap().trim_end();
+        assert!(first.starts_with("pi · ready  ·  24h"), "{first:?}");
+        assert!(display_width(first) <= 20);
+    }
+
+    #[test]
+    fn clearing_a_header_status_removes_it() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        set_status(&mut sim, "header:usage", "24h ↑14.0k");
+        let shown = buffer_text(sim.capture_frame(80, 10), 80, 10);
+        assert!(shown.lines().next().unwrap().contains("24h"), "{shown}");
+        set_status(&mut sim, "header:usage", "");
+        assert!(!buffer_text(sim.capture_frame(80, 10), 80, 10).contains("24h"));
+        assert!(sim.model().ext_status.is_empty());
+    }
+
+    #[test]
+    fn status_snapshot_uses_the_overridden_context_window() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"openai":{"modelOverrides":{"gpt-4o":{"contextWindow":500000}}}}}"#,
+        )
+        .expect("models.json");
+        let auth = crate::auth::AuthStorage::load(dir.path().join("auth.json")).expect("auth");
+        let registry = crate::models::ModelRegistry::load(&auth, Some(models_path));
+        let provider = Arc::new(crate::providers::openai::OpenAIProvider::new("gpt-4o"));
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        handle.session_mut().set_model_registry(registry);
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        runtime.block_on(send_status_snapshot(&handle, dir.path(), &agent_tx));
+        let Ok(PiMsg::StatusSnapshot(snapshot)) = agent_rx.try_recv() else {
+            panic!("no status snapshot sent");
+        };
+        assert_eq!(snapshot.context_window, 500_000);
+    }
+
 }
 
 #[cfg(test)]
