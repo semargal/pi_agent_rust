@@ -3496,10 +3496,10 @@ impl PiFtuiModel {
         // gh #276: `str::lines()` hides the new empty row immediately after
         // Enter, and hard-line counts miss soft wraps. Ask the actual widget
         // so its layout, viewport, and cursor use the same visual rows.
-        u16::try_from(
-            self.displayed_editor()
-                .visual_line_count_up_to(width, usize::from(MAX_INPUT_ROWS)),
-        )
+        u16::try_from(self.displayed_editor().visual_line_count_up_to(
+            width.saturating_sub(input_gutter(width)),
+            usize::from(MAX_INPUT_ROWS),
+        ))
         .unwrap_or(MAX_INPUT_ROWS)
         .min(MAX_INPUT_ROWS)
     }
@@ -3882,7 +3882,12 @@ impl PiFtuiModel {
             && (self.history_cursor.is_some()
                 || self
                     .input
-                    .visual_line_count_up_to(self.input.rendered_width().unwrap_or(self.term.0), 2)
+                    .visual_line_count_up_to(
+                        self.input
+                            .rendered_width()
+                            .unwrap_or_else(|| self.term.0.saturating_sub(input_gutter(self.term.0))),
+                        2,
+                    )
                     == 1)
     }
 
@@ -10298,6 +10303,7 @@ impl PiFtuiModel {
 
         // Input editor while idle or answering an ask card; processing note
         // while the agent works uninterruptibly.
+        let (gutter, editor) = split_input_region(regions.input);
         if self.input_active() {
             if self
                 .web_remote
@@ -10307,12 +10313,19 @@ impl PiFtuiModel {
             {
                 self.hide_web_region(regions.input);
             }
-            self.displayed_editor().render(regions.input, frame);
+            self.displayed_editor().render(editor, frame);
         } else {
             Paragraph::new(Text::raw(
                 "… processing (esc to abort, ctrl+c twice to quit)",
             ))
-            .render(regions.input, frame);
+            .render(editor, frame);
+        }
+        if gutter.width > 0 {
+            Paragraph::new(Text::from_lines([ftui::text::Line::styled(
+                PROMPT_SYMBOL,
+                ftui::Style::new().fg(self.palette.accent),
+            )]))
+            .render(Rect { height: gutter.height.min(1), ..gutter }, frame);
         }
 
         // Only temporary controls need a row below the panels.
@@ -13848,6 +13861,28 @@ async fn send_status_snapshot(
             .as_ref()
             .map(crate::approval::ApprovalState::mode),
     });
+}
+
+/// The prompt mark drawn left of the editor; never part of the draft.
+const PROMPT_SYMBOL: &str = "❯ ";
+
+/// Cells left of the editor for [`PROMPT_SYMBOL`]; none on a very narrow row.
+fn input_gutter(width: u16) -> u16 {
+    if width < 10 { 0 } else { 2 }
+}
+
+/// Split the input region into the prompt gutter and the editor rect.
+fn split_input_region(region: Rect) -> (Rect, Rect) {
+    let gutter = input_gutter(region.width);
+    (
+        Rect::new(region.x, region.y, gutter, region.height),
+        Rect::new(
+            region.x.saturating_add(gutter),
+            region.y,
+            region.width - gutter,
+            region.height,
+        ),
+    )
 }
 
 fn is_header_status(key: &str) -> bool {
@@ -18055,8 +18090,8 @@ mod tests {
                 Some("suspend/resume: terminal unavailable")
             );
             let _ = frame_with_cursor(sim.model(), 30, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 10));
-            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 0, 10));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 10));
+            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 10));
             type_str(&mut sim, "X");
             assert_eq!(sim.model().input.text(), "Xpartial answer");
         }
@@ -19317,10 +19352,10 @@ mod tests {
             .1;
         sim.inject_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
-            2,
+            4,
             bottom - 1,
         ));
-        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 2, bottom - 1));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, bottom - 1));
         let cursor = sim.model().input.cursor();
         assert_eq!((cursor.line, cursor.grapheme), (0, 2));
         assert!(sim.model().input.selection().is_none());
@@ -19333,7 +19368,7 @@ mod tests {
         assert_eq!(sim.model().input_history[0], "first\nsecond");
         assert_eq!(
             frame_with_cursor(sim.model(), 20, 12).1,
-            Some((3, bottom - 1))
+            Some((5, bottom - 1))
         );
     }
 
@@ -19350,15 +19385,15 @@ mod tests {
             .1;
         sim.inject_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
-            1,
+            3,
             bottom - 2,
         ));
         sim.inject_event(mouse(
             MouseEventKind::Drag(MouseButton::Left),
-            3,
+            5,
             bottom - 1,
         ));
-        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, bottom - 1));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 5, bottom - 1));
         assert_eq!(
             sim.model().input.selected_text().as_deref(),
             Some("irst\nsec")
@@ -19379,16 +19414,16 @@ mod tests {
     #[test]
     fn mouse_clicks_follow_wrapping_graphemes_and_the_scrolled_editor_viewport() {
         for (text, width, click, logical, caret) in [
-            ("aaaa bbbb cccc", 10, (2, 9), (0, 12), (2, 9)),
+            ("aaaa bbbb cccc", 12, (4, 9), (0, 12), (4, 9)),
             ("界界x", 4, (1, 8), (0, 0), (0, 8)),
             ("界界x", 4, (3, 8), (0, 1), (2, 8)),
             ("界界", 4, (3, 9), (0, 2), (0, 9)),
             (
                 "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven",
                 20,
-                (2, 5),
+                (4, 5),
                 (3, 2),
-                (2, 5),
+                (4, 5),
             ),
         ] {
             // Independent presses must not turn into timed double clicks.
@@ -19427,10 +19462,10 @@ mod tests {
             let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
             sim.init();
             let before = sim.model().input.cursor();
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 8));
             assert_eq!(sim.model().input.cursor(), before, "before first paint");
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 8));
             let before = sim.model().input.cursor();
             assert_eq!((before.line, before.grapheme), (0, 2));
 
@@ -19444,15 +19479,15 @@ mod tests {
                 sim.send(PiFtuiMsg::Resumed);
                 (20, 12)
             };
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 8));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 7, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 6, 8));
             assert_eq!(sim.model().input.cursor(), before, "stale viewport");
             assert!(sim.model().input.selection().is_none());
 
             let _ = frame_with_cursor(sim.model(), width, height);
             sim.inject_event(mouse(
                 MouseEventKind::Down(MouseButton::Left),
-                1,
+                3,
                 height - 3,
             ));
             let before = sim.model().input.cursor();
@@ -19460,7 +19495,7 @@ mod tests {
             sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
             sim.inject_event(mouse(
                 MouseEventKind::Drag(MouseButton::Left),
-                4,
+                6,
                 height - 3,
             ));
             assert_eq!(sim.model().input.cursor(), before, "press outside editor");
@@ -19480,7 +19515,7 @@ mod tests {
             let before = sim.model().input.cursor();
             let first_row = terminal_height - 4;
             let second_row = terminal_height - 3;
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, first_row));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, first_row));
             assert_eq!(sim.model().input.cursor(), before, "unknown physical size");
 
             sim.inject_event(Event::Resize {
@@ -19488,31 +19523,31 @@ mod tests {
                 height: terminal_height,
             });
             let _ = frame_with_cursor(sim.model(), 20, frame_height);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, first_row));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, first_row));
             let before = sim.model().input.cursor();
             assert_eq!((before.line, before.grapheme), (0, 2));
 
             // A press in shell scrollback must not become a press at row 0.
             let above = terminal_height - frame_height - 1;
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, above));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, above));
             let _ = frame_with_cursor(sim.model(), 20, frame_height);
             sim.inject_event(mouse(
                 MouseEventKind::Drag(MouseButton::Left),
-                3,
+                5,
                 second_row,
             ));
             assert_eq!(sim.model().input.cursor(), before);
             assert!(sim.model().input.selection().is_none());
 
             // A drag and its release outside the UI still reach the editor.
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, first_row));
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 1, above));
-            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 1, above));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, first_row));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, above));
+            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, above));
             assert_eq!(sim.model().input.selected_text().as_deref(), Some("i"));
             let before = sim.model().input.cursor();
             sim.inject_event(mouse(
                 MouseEventKind::Drag(MouseButton::Left),
-                3,
+                5,
                 second_row,
             ));
             assert_eq!(sim.model().input.cursor(), before, "release above frame");
@@ -19520,23 +19555,23 @@ mod tests {
 
             // InlineAuto can grow without Resize. Repaint cancels the old
             // gesture and changes the physical-to-local row translation.
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, first_row));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 6, first_row));
             let before = sim.model().input.cursor();
             let grown_height = frame_height + 2;
             let _ = frame_with_cursor(sim.model(), 20, grown_height);
             sim.inject_event(mouse(
                 MouseEventKind::Drag(MouseButton::Left),
-                3,
+                5,
                 second_row,
             ));
             assert_eq!(sim.model().input.cursor(), before, "frame grew");
             assert!(sim.model().input.selection().is_none());
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, first_row));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, first_row));
             let cursor = sim.model().input.cursor();
             assert_eq!((cursor.line, cursor.grapheme), (0, 1));
             assert_eq!(
                 frame_with_cursor(sim.model(), 20, grown_height).1,
-                Some((1, grown_height - 4))
+                Some((3, grown_height - 4))
             );
             assert_eq!(sim.model().input.text(), "first\nsecond");
         }
@@ -19682,10 +19717,10 @@ mod tests {
     #[test]
     fn a_drag_that_starts_in_the_editor_goes_to_the_editor() {
         let mut sim = mouse_sim("first\nsecond");
-        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 8));
         assert!(!sim.model().transcript_drag.borrow().is_dragging());
-        sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
-        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
+        sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 5, 9));
         assert_eq!(
             sim.model().input.selected_text().as_deref(),
             Some("irst\nsec")
@@ -19713,7 +19748,7 @@ mod tests {
                 sim.init();
                 sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 9));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 9));
                 if card == "ask" {
                     sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
                         "mouse-answer",
@@ -19730,13 +19765,13 @@ mod tests {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
                 let before = sim.model().input.cursor();
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 8));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 8));
                 assert_eq!(sim.model().input.cursor(), before, "{card}: {draft:?}");
                 assert!(sim.model().input.selection().is_none());
 
-                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
-                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
-                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
+                sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 8));
+                sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
+                sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 5, 9));
                 assert_eq!(
                     sim.model().input.selected_text().as_deref(),
                     Some("irst\nsec")
@@ -19766,23 +19801,23 @@ mod tests {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
             }
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 8));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 8));
             sim.send(PiFtuiMsg::Agent(PiMsg::LoginPending {
                 provider,
                 accepts_empty_input: false,
             }));
             let restored_cursor = sim.model().input.cursor();
             let _ = frame_with_cursor(sim.model(), 20, 12);
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
             assert_eq!(sim.model().input.cursor(), restored_cursor);
             assert!(sim.model().input.selection().is_none());
             if sim.model().input.is_empty() {
                 sim.inject_event(Event::Paste(ftui::PasteEvent::new("first\nsecond", true)));
                 let _ = frame_with_cursor(sim.model(), 20, 12);
             }
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 8));
-            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 9));
-            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 3, 9));
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 3, 8));
+            sim.inject_event(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 9));
+            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 5, 9));
             type_str(&mut sim, "X");
             assert_eq!(sim.model().input.text(), "fXond");
         }
@@ -19834,8 +19869,8 @@ mod tests {
         sim.init();
         let _ = frame_with_cursor(sim.model(), 20, 12);
         assert!(!sim.model().completion_visible());
-        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 10));
-        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 10));
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 10));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 10));
         assert_eq!(sim.model().input.text(), "/he");
         assert_eq!(sim.model().input.cursor().grapheme, 2);
         assert!(sim.model().completion_visible());
@@ -19908,8 +19943,8 @@ mod tests {
             assert_eq!(sim.model().input_rows(), 2, "{modifiers:?}");
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[8..10], &["Hello world", ""], "{modifiers:?}");
-            assert_eq!(cursor, Some((0, 9)), "{modifiers:?}");
+            assert_eq!(&rows[8..10], &["❯ Hello world", ""], "{modifiers:?}");
+            assert_eq!(cursor, Some((2, 9)), "{modifiers:?}");
 
             // Windows and enhanced Linux key protocols can emit releases.
             sim.inject_event(Event::Key(KeyEvent {
@@ -19927,14 +19962,14 @@ mod tests {
             assert_eq!(sim.model().input_rows(), 3);
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[7..10], &["Hello world", "", ""]);
-            assert_eq!(cursor, Some((0, 9)));
+            assert_eq!(&rows[7..10], &["❯ Hello world", "", ""]);
+            assert_eq!(cursor, Some((2, 9)));
 
             type_str(&mut sim, "asd");
             let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
             let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-            assert_eq!(&rows[7..10], &["Hello world", "", "asd"]);
-            assert_eq!(cursor, Some((3, 9)));
+            assert_eq!(&rows[7..10], &["❯ Hello world", "", "  asd"]);
+            assert_eq!(cursor, Some((5, 9)));
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
             assert_eq!(
                 submit_rx.try_recv().expect("multiline prompt submitted"),
@@ -19967,8 +20002,8 @@ mod tests {
         sim.inject_event(key(KeyCode::Char('n'), Modifiers::CTRL));
         let (frame, cursor) = frame_with_cursor(sim.model(), 30, 10);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[6..8], &["first", ""]);
-        assert_eq!(cursor, Some((0, 7)));
+        assert_eq!(&rows[6..8], &["❯ first", ""]);
+        assert_eq!(cursor, Some((2, 7)));
         assert!(submit_rx.try_recv().is_err());
         type_str(&mut sim, "second");
         sim.inject_event(key(KeyCode::Enter, Modifiers::CTRL));
@@ -20006,7 +20041,7 @@ mod tests {
                 sim.inject_event(key(KeyCode::Char('j'), Modifiers::CTRL));
                 type_str(&mut sim, "safe");
                 let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-                assert_eq!(cursor, Some((4, 9)));
+                assert_eq!(cursor, Some((6, 9)));
                 sim.inject_event(key(KeyCode::Char('r'), Modifiers::CTRL));
                 assert_eq!(
                     submit_rx.try_recv().expect("configured submit"),
@@ -20161,8 +20196,8 @@ mod tests {
         assert_eq!(sim.model().input_rows(), MAX_INPUT_ROWS);
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[5..10], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 9)));
+        assert_eq!(&rows[5..10], &["❯ second", "  third", "  fourth", "  fifth", ""]);
+        assert_eq!(cursor, Some((2, 9)));
 
         // Six logical lines become five: the viewport's height stays capped,
         // but it must reveal the first line instead of keeping a blank tail.
@@ -20172,15 +20207,15 @@ mod tests {
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
         assert_eq!(
             &rows[5..10],
-            &["first", "second", "third", "fourth", "fifth"]
+            &["❯ first", "  second", "  third", "  fourth", "  fifth"]
         );
-        assert_eq!(cursor, Some((5, 9)));
+        assert_eq!(cursor, Some((7, 9)));
 
         sim.model_mut().input.undo();
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[5..10], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 9)));
+        assert_eq!(&rows[5..10], &["❯ second", "  third", "  fourth", "  fifth", ""]);
+        assert_eq!(cursor, Some((2, 9)));
     }
 
     #[test]
@@ -20189,38 +20224,38 @@ mod tests {
         let mut sim = ProgramSimulator::new(model);
         sim.init();
         sim.inject_event(Event::Resize {
-            width: 10,
+            width: 12,
             height: 12,
         });
-        let _ = frame_with_cursor(sim.model(), 10, 12);
+        let _ = frame_with_cursor(sim.model(), 12, 12);
         for ch in "aaaa bbbb cccc".chars() {
             sim.inject_event(key(KeyCode::Char(ch), Modifiers::empty()));
-            let _ = frame_with_cursor(sim.model(), 10, 12);
+            let _ = frame_with_cursor(sim.model(), 12, 12);
         }
         assert_eq!(sim.model().input_rows(), 2);
-        let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 12, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[8..10], &["aaaa bbbb", "cccc"]);
-        assert_eq!(cursor, Some((4, 9)));
+        assert_eq!(&rows[8..10], &["❯ aaaa bbbb", "  cccc"]);
+        assert_eq!(cursor, Some((6, 9)));
         assert_eq!(sim.model().input.text(), "aaaa bbbb cccc");
 
         // A wider frame must use its own width even before Resize reaches
         // the model. The old wrapped anchor cannot hide the first words.
         let (frame, cursor) = frame_with_cursor(sim.model(), 30, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(rows[9], "aaaa bbbb cccc");
-        assert_eq!(cursor, Some((14, 9)));
+        assert_eq!(rows[9], "❯ aaaa bbbb cccc");
+        assert_eq!(cursor, Some((16, 9)));
         assert_eq!(sim.model().input.cursor().line, 0);
 
         sim.inject_event(Event::Resize {
-            width: 10,
+            width: 12,
             height: 12,
         });
         sim.inject_event(key(KeyCode::Enter, Modifiers::SHIFT));
-        let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 12, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[7..10], &["aaaa bbbb", "cccc", ""]);
-        assert_eq!(cursor, Some((0, 9)));
+        assert_eq!(&rows[7..10], &["❯ aaaa bbbb", "  cccc", ""]);
+        assert_eq!(cursor, Some((2, 9)));
         assert_eq!(sim.model().input.text(), "aaaa bbbb cccc\n");
     }
 
@@ -20234,10 +20269,10 @@ mod tests {
         sim.init();
 
         // The frame establishes the actual editor width without a Resize.
-        let _ = frame_with_cursor(sim.model(), 10, 12);
+        let _ = frame_with_cursor(sim.model(), 12, 12);
         type_str(&mut sim, "abcdefghij");
-        assert_eq!(sim.model().input_rows_at_width(10), 2);
-        let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
+        assert_eq!(sim.model().input_rows_at_width(12), 2);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 12, 12);
         let editor_rows: Vec<_> = frame
             .lines()
             .rev()
@@ -20245,25 +20280,25 @@ mod tests {
             .take(2)
             .map(str::trim_end)
             .collect();
-        assert_eq!(editor_rows, ["", "abcdefghij"]);
-        assert_eq!(cursor, Some((0, 9)));
+        assert_eq!(editor_rows, ["", "❯ abcdefghij"]);
+        assert_eq!(cursor, Some((2, 9)));
 
         for (code, grapheme, expected_cursor) in [
-            (KeyCode::Up, 0, Some((0, 8))),
-            (KeyCode::Down, 10, Some((0, 9))),
+            (KeyCode::Up, 0, Some((2, 8))),
+            (KeyCode::Down, 10, Some((2, 9))),
         ] {
             sim.inject_event(key(code, Modifiers::empty()));
             assert_eq!(sim.model().input.text(), "abcdefghij");
             assert_eq!(sim.model().input.cursor().grapheme, grapheme);
             assert_eq!(sim.model().history_cursor, None);
-            let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
+            let (_, cursor) = frame_with_cursor(sim.model(), 12, 12);
             assert_eq!(cursor, expected_cursor);
         }
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::SHIFT));
         assert_eq!(sim.model().input.text(), "abcdefghij\n");
-        assert_eq!(sim.model().input_rows_at_width(10), 2);
-        let (frame, cursor) = frame_with_cursor(sim.model(), 10, 12);
+        assert_eq!(sim.model().input_rows_at_width(12), 2);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 12, 12);
         let editor_rows: Vec<_> = frame
             .lines()
             .rev()
@@ -20271,11 +20306,11 @@ mod tests {
             .take(2)
             .map(str::trim_end)
             .collect();
-        assert_eq!(editor_rows, ["", "abcdefghij"]);
-        assert_eq!(cursor, Some((0, 9)));
+        assert_eq!(editor_rows, ["", "❯ abcdefghij"]);
+        assert_eq!(cursor, Some((2, 9)));
         type_str(&mut sim, "x");
-        let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((1, 9)));
+        let (_, cursor) = frame_with_cursor(sim.model(), 12, 12);
+        assert_eq!(cursor, Some((3, 9)));
         assert!(submit_rx.try_recv().is_err());
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -32842,7 +32877,7 @@ mod tests {
             let (x, y) = cursor.expect("completed draft keeps a visible cursor");
             assert!(x < width && y < 12, "width {width}: {rendered:?}");
             if width == 80 {
-                assert_eq!(x, 13, "unwrapped CJK cursor uses display cells");
+                assert_eq!(x, 15, "unwrapped CJK cursor uses display cells");
             }
             assert_eq!(sim.model().input.text(), completed);
             assert_eq!(sim.model().input.cursor(), CursorPosition::new(1, 11, 13));
@@ -37853,19 +37888,19 @@ mod tests {
 
         // The displayed width is authoritative even before a Resize event.
         // This single logical line occupies two rows, so Up must edit it.
-        let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 9)));
+        let (_, cursor) = frame_with_cursor(sim.model(), 12, 12);
+        assert_eq!(cursor, Some((9, 9)));
         sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
         assert_eq!(sim.model().input.text(), "abcdefghijklmnopq");
         assert_eq!(sim.model().input.cursor().grapheme, 7);
         assert_eq!(sim.model().history_cursor, None);
-        let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 8)));
+        let (_, cursor) = frame_with_cursor(sim.model(), 12, 12);
+        assert_eq!(cursor, Some((9, 8)));
 
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         assert_eq!(sim.model().input.cursor().grapheme, 17);
-        let (_, cursor) = frame_with_cursor(sim.model(), 10, 12);
-        assert_eq!(cursor, Some((7, 9)));
+        let (_, cursor) = frame_with_cursor(sim.model(), 12, 12);
+        assert_eq!(cursor, Some((9, 9)));
 
         // Once the draft really fits on one row, normal history recall and
         // draft restoration still work, including after a width change.
@@ -37901,13 +37936,13 @@ mod tests {
 
         sim.inject_event(key(KeyCode::Char('n'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((8, 8)));
+        assert_eq!(cursor, Some((10, 8)));
         sim.inject_event(key(KeyCode::Char('r'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((10, 8)));
+        assert_eq!(cursor, Some((12, 8)));
         sim.inject_event(key(KeyCode::Char('j'), Modifiers::CTRL));
         let (_, cursor) = frame_with_cursor(sim.model(), 20, 12);
-        assert_eq!(cursor, Some((8, 9)));
+        assert_eq!(cursor, Some((10, 9)));
         assert_eq!(sim.model().input.text(), "abcdefghij\nklmnopqr");
         assert_eq!(sim.model().history_cursor, None);
 
@@ -37946,8 +37981,8 @@ mod tests {
             .take(3)
             .map(str::trim_end)
             .collect();
-        assert_eq!(editor_rows, ["second", "middle", "first"]);
-        assert_eq!(cursor, Some((6, 8)));
+        assert_eq!(editor_rows, ["  second", "  middle", "❯ first"]);
+        assert_eq!(cursor, Some((8, 8)));
         assert!(submit_rx.try_recv().is_err());
 
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -39936,6 +39971,97 @@ mod tests {
         assert_eq!(snapshot.context_window, 500_000);
     }
 
+    fn prompt_rows(sim: &ProgramSimulator<PiFtuiModel>, width: u16) -> Vec<String> {
+        let (frame, _) = frame_with_cursor(sim.model(), width, 12);
+        frame.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_prompt_mark_shows_for_an_empty_and_a_filled_draft() {
+        for draft in ["", "hello"] {
+            let (_tx, mut model) = new_model();
+            model.input.set_text(draft);
+            let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
+            sim.init();
+            let rows = prompt_rows(&sim, 30);
+            let marked: Vec<_> = rows.iter().filter(|row| row.contains('❯')).collect();
+            assert_eq!(marked.len(), 1, "{draft:?}: {rows:?}");
+            // An empty draft shows the placeholder after the mark.
+            assert!(marked[0].starts_with(&format!("❯ {draft}")), "{marked:?}");
+        }
+    }
+
+    #[test]
+    fn the_caret_starts_after_the_prompt_mark() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
+        sim.init();
+        assert_eq!(frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0), Some(2));
+        type_str(&mut sim, "hi");
+        assert_eq!(frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0), Some(4));
+    }
+
+    #[test]
+    fn wrapped_rows_align_under_the_text_at_the_exact_wrap_edge() {
+        // Twelve cells leave a ten cell editor next to the mark.
+        for (draft, rows) in [("abcdefghi", 1), ("abcdefghij", 2), ("abcdefghijklmno", 2)] {
+            let (_tx, mut model) = new_model();
+            model.input.set_text(draft);
+            let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
+            sim.init();
+            let _ = frame_with_cursor(sim.model(), 12, 12);
+            assert_eq!(sim.model().input_rows_at_width(12), rows, "{draft}");
+            let screen = prompt_rows(&sim, 12);
+            let at = screen.iter().position(|row| row.contains('❯')).unwrap();
+            assert!(screen[at].starts_with("❯ abcdefghi"), "{screen:?}");
+            if draft.len() == 15 {
+                assert_eq!(screen[at + 1].trim_end(), "  klmno", "{screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_selects_the_right_character_beside_the_mark() {
+        let (_tx, mut model) = new_model();
+        model.input.set_text("hello world");
+        let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
+        sim.init();
+        let row = frame_with_cursor(sim.model(), 30, 12).1.expect("cursor").1;
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2 + 4, row));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 2 + 4, row));
+        assert_eq!(sim.model().input.cursor().grapheme, 4);
+    }
+
+    #[test]
+    fn sent_text_has_no_prompt_mark() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "hello");
+        let _ = frame_with_cursor(sim.model(), 30, 12);
+        assert_eq!(sim.model().input.text(), "hello");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let sent = format!("{:?}", submit_rx.try_recv().expect("sent"));
+        assert!(sent.contains("hello") && !sent.contains('❯'), "{sent}");
+    }
+
+    #[test]
+    fn narrow_widths_never_panic_and_drop_the_gutter_under_ten() {
+        for width in 0..=12_u16 {
+            let (_tx, mut model) = new_model();
+            model.input.set_text("abc");
+            let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
+            sim.init();
+            let rows = prompt_rows(&sim, width);
+            let marked = rows.iter().any(|row| row.contains('❯'));
+            assert_eq!(marked, width >= 10, "{width}: {rows:?}");
+            assert_eq!(input_gutter(width), if width >= 10 { 2 } else { 0 });
+            let (gutter, editor) = split_input_region(Rect::new(0, 0, width, 3));
+            assert_eq!(gutter.width + editor.width, width);
+        }
+    }
 }
 
 #[cfg(test)]
