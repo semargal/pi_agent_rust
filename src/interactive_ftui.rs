@@ -1593,9 +1593,31 @@ fn picker_model_matches(query: &str, id: &str, item: &str, info: Option<&ModelPi
                 _ => false,
             };
         }
-        crate::model_selector::full_id_matches_query(term, id)
-            || (item != id && crate::model_selector::fuzzy_match(term, item))
+        // A word is one contiguous piece of the id, the shown row or a
+        // provider alias; scattered letters would match nearly every row.
+        let alias_hit = id.split_once('/').is_some_and(|(provider, _)| {
+            crate::provider_metadata::provider_metadata(provider)
+                .is_some_and(|meta| meta.aliases.iter().any(|alias| contains_word(term, alias)))
+        });
+        contains_word(term, id) || contains_word(term, item) || alias_hit
     })
+}
+
+/// `word` occurs in `text` ignoring case and punctuation (`gpt5` finds
+/// `gpt-5`). A word without letters or digits is compared raw.
+fn contains_word(word: &str, text: &str) -> bool {
+    let squash = |value: &str| {
+        value
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let needle = squash(word);
+    if needle.is_empty() {
+        return text.to_lowercase().contains(&word.to_lowercase());
+    }
+    squash(text).contains(&needle)
 }
 
 /// Modal list picker rendered over the conversation body. All pickers of the
@@ -28397,26 +28419,26 @@ mod tests {
         assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
         assert!(sim.model().picker.as_ref().unwrap().query.is_empty());
 
-        type_str(&mut sim, "g");
+        type_str(&mut sim, "o");
         let picker = sim.model().picker.as_ref().unwrap();
         assert_eq!(picker.selected, 0, "filtering resets the selection");
-        assert_eq!(picker.shown, vec![0, 2, 3]);
+        assert_eq!(picker.shown, vec![0, 1, 2, 3]);
 
         sim.inject_event(key(KeyCode::Char('k'), Modifiers::empty()));
         let picker = sim.model().picker.as_ref().unwrap();
-        assert_eq!(picker.query, "gk");
+        assert_eq!(picker.query, "ok");
         assert_eq!(picker.shown, vec![3]);
 
         sim.inject_event(key(KeyCode::Backspace, Modifiers::empty()));
         let picker = sim.model().picker.as_ref().unwrap();
-        assert_eq!(picker.query, "g");
-        assert_eq!(picker.shown, vec![0, 2, 3]);
-        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
-        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
-        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        assert_eq!(picker.query, "o");
+        assert_eq!(picker.shown, vec![0, 1, 2, 3]);
+        for _ in 0..4 {
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        }
         assert_eq!(
             sim.model().picker.as_ref().unwrap().selected,
-            2,
+            3,
             "Down stops at the last match"
         );
     }
@@ -39695,6 +39717,35 @@ mod tests {
                 model: "gpt-5-free".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_word_matches_whole_text_not_scattered_letters() {
+        let rows = [
+            "anthropic/claude-3-7-sonnet-20250219 \u{b7} Claude Sonnet 3.7",
+            "anthropic/claude-haiku-4-5 \u{b7} Claude Haiku 4.5 (latest)",
+            "anthropic/claude-opus-4-5 \u{b7} Claude Opus 4.5 (latest)",
+            "claude-code/claude-opus-5-6 \u{b7} Opus 5.6",
+        ];
+        let hits = |query: &str| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    let id = row.split(" \u{b7} ").next().unwrap();
+                    picker_model_matches(query, id, row, None)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("claude opus"), [2, 3]);
+        assert_eq!(hits("opus5.6"), [3]);
+        assert_eq!(hits("opus 5.6"), [3]);
+        assert_eq!(hits("OPUS"), [2, 3]);
+        assert_eq!(hits("gpt5"), Vec::<usize>::new());
+        // Provider aliases still count: "grok" is an alias of xai.
+        assert!(picker_model_matches("grok", "xai/some-model", "xai/some-model", None));
+        // A word of punctuation only is compared raw, not matched to all.
+        assert_eq!(hits("("), [1, 2]);
     }
 
     #[test]
