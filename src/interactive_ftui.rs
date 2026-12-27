@@ -949,6 +949,25 @@ fn last_url(transcript: &[TranscriptEntry]) -> Option<String> {
     })
 }
 
+fn thinking_levels_label(levels: &[crate::model::ThinkingLevel]) -> String {
+    levels
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refusal text shared by `/think` and `/model id:level`.
+fn unsupported_thinking_level(
+    level: crate::model::ThinkingLevel,
+    levels: &[crate::model::ThinkingLevel],
+) -> String {
+    format!(
+        "Unsupported thinking level: {level}. Available: {}",
+        thinking_levels_label(levels)
+    )
+}
+
 /// The fenced code blocks in markdown `text`, in order, as `(language,
 /// code)`. An unterminated fence runs to the end, as a streaming renderer
 /// would show it.
@@ -1557,6 +1576,28 @@ pub struct AskUiReply {
     pub response: AskResponse,
 }
 
+use crate::interactive::ModelPickerInfo;
+
+fn picker_model_matches(query: &str, id: &str, item: &str, info: Option<&ModelPickerInfo>) -> bool {
+    query.split_whitespace().all(|term| {
+        if term.starts_with('#') {
+            return match term.to_ascii_lowercase().as_str() {
+                "#image" => info.is_some_and(|row| row.images),
+                "#think" => info.is_some_and(|row| row.levels.iter().any(|level| {
+                    *level != crate::model::ThinkingLevel::Off
+                })),
+                "#free" => id.ends_with("-free") || id.ends_with(":free"),
+                "#local" => id.split_once('/').is_some_and(|(provider, _)| {
+                    crate::provider_metadata::provider_is_keyless_local(provider)
+                }),
+                _ => false,
+            };
+        }
+        crate::model_selector::full_id_matches_query(term, id)
+            || (item != id && crate::model_selector::fuzzy_match(term, item))
+    })
+}
+
 /// Modal list picker rendered over the conversation body. All pickers of the
 /// bubbletea stack (theme, model, session, branch) share this shape; while
 /// open it captures every key (Up/Down navigate, Enter confirms, Esc
@@ -1564,6 +1605,7 @@ pub struct AskUiReply {
 /// the modal-capture chain in `update_inner`.
 struct PickerOverlay {
     title: String,
+    model_info: Arc<HashMap<String, ModelPickerInfo>>,
     items: Vec<String>,
     /// Selection values when they differ from the display items (e.g. the
     /// session picker shows names but selects paths). Empty → items are the
@@ -1588,6 +1630,7 @@ impl PickerOverlay {
         let shown = (0..items.len()).collect();
         Self {
             title: title.into(),
+            model_info: Arc::default(),
             items,
             values,
             query: String::new(),
@@ -1609,8 +1652,7 @@ impl PickerOverlay {
             // a display name shown beside it (GH #214) also finds the row.
             PickerKind::Model => {
                 let id = self.values.get(index).unwrap_or(item);
-                crate::model_selector::full_id_matches_query(query, id)
-                    || (item != id && crate::model_selector::fuzzy_match(query, item))
+                picker_model_matches(query, id, item, self.model_info.get(id))
             }
             PickerKind::Theme
             | PickerKind::Settings
@@ -2385,6 +2427,7 @@ pub struct PiFtuiModel {
     /// Display names (`models.json`/catalog `name`) by `provider/model-id`,
     /// shown beside the identity in the `/model` picker (GH #214).
     model_names: HashMap<String, String>,
+    model_info: Arc<HashMap<String, ModelPickerInfo>>,
     /// Set by `/exit`//`/quit`; the update loop turns it into `Cmd::quit()`.
     pending_quit: bool,
     /// Raised by `/restart` before quitting; `run` relaunches once the
@@ -2799,16 +2842,8 @@ fn refresh_live_models(
         config,
         cwd,
     );
-    let rows: Vec<_> = choices
-        .into_iter()
-        .map(|entry| {
-            (
-                format!("{}/{}", entry.model.provider, entry.model.id),
-                entry.model.name,
-            )
-        })
-        .collect();
-    *admitted = rows.iter().map(|(id, _)| id.clone()).collect();
+    let rows: Vec<_> = choices.into_iter().map(ModelPickerInfo::from).collect();
+    *admitted = rows.iter().map(|row| row.id.clone()).collect();
     *previous = Some(registry);
     let _ = agent_tx.send(PiMsg::ModelCatalog(rows));
 }
@@ -2970,6 +3005,7 @@ impl PiFtuiModel {
             settings_pending: false,
             available_models: Vec::new(),
             model_names: HashMap::new(),
+            model_info: Arc::default(),
             pending_quit: false,
             restart_request: None,
             available_sessions: Vec::new(),
@@ -3385,6 +3421,12 @@ impl PiFtuiModel {
     pub fn with_model_names(mut self, names: HashMap<String, String>) -> Self {
         self.model_names = names;
         self
+    }
+
+    fn set_model_catalog(&mut self, rows: Vec<ModelPickerInfo>) {
+        self.available_models = rows.iter().map(|row| row.id.clone()).collect();
+        self.model_names = rows.iter().map(|row| (row.id.clone(), row.name.clone())).collect();
+        self.model_info = Arc::new(rows.into_iter().map(|row| (row.id.clone(), row)).collect());
     }
 
     /// Provide `(display label, session path)` entries for `/resume`.
@@ -4759,15 +4801,17 @@ impl PiFtuiModel {
                 self.autocomplete.close();
             }
             PiMsg::ModelCatalog(models) => {
-                self.available_models = models.iter().map(|(id, _)| id.clone()).collect();
-                self.model_names = models.into_iter().collect();
+                self.set_model_catalog(models);
                 if self
                     .picker
                     .as_ref()
                     .is_some_and(|picker| matches!(picker.kind, PickerKind::Model))
                 {
-                    self.picker = None;
+                    let query = self.picker.take().map(|p| p.query).unwrap_or_default();
                     self.route_model_command("");
+                    if let Some(picker) = &mut self.picker {
+                        picker.push_query_str(&query);
+                    }
                 }
             }
             PiMsg::ResourcesReloadedWithCatalog { resources, catalog } => {
@@ -5963,8 +6007,14 @@ impl PiFtuiModel {
     /// `/model` handling: bare opens the picker, `provider/model` switches.
     fn route_model_command(&mut self, spec: &str) {
         {
-            if spec.is_empty() {
-                // Bare /model opens the picker over the registry list.
+            // Words, tags and an ambiguous single word all search the picker.
+            let search = spec.is_empty()
+                || spec.starts_with('#')
+                || spec.contains(char::is_whitespace)
+                || resolve_model_selector(&self.available_models, spec)
+                    .is_err_and(|message| message.starts_with("Ambiguous"));
+            if search {
+                // Search across the same admitted models as the keyboard picker.
                 if self.available_models.is_empty() {
                     self.push_entry(
                         EntryRole::Error,
@@ -5984,17 +6034,28 @@ impl PiFtuiModel {
                             _ => id.clone(),
                         })
                         .collect();
-                    self.picker = Some(PickerOverlay::new(
-                        "Model (Enter to switch, Esc to close)",
+                    let mut picker = PickerOverlay::new(
+                        "Model",
                         rows,
                         self.available_models.clone(),
                         PickerKind::Model,
-                    ));
+                    );
+                    picker.model_info = Arc::clone(&self.model_info);
+                    picker.push_query_str(spec);
+                    self.picker = Some(picker);
                 }
             } else {
                 match resolve_model_selector(&self.available_models, spec) {
                     Ok((provider, model, level)) => {
                         let target = format!("{provider}/{model}");
+                        // Unknown (pass-through) models are judged by the driver.
+                        if let Some((level, info)) = level.zip(self.model_info.get(&target))
+                            && !info.levels.contains(&level)
+                        {
+                            let message = unsupported_thinking_level(level, &info.levels);
+                            self.push_entry(EntryRole::Error, message);
+                            return;
+                        }
                         self.push_entry(
                             EntryRole::System,
                             format!("switching model to {target} ..."),
@@ -9941,7 +10002,11 @@ impl PiFtuiModel {
         Paragraph::new(Text::from_lines(lines)).render(regions.body, frame);
         let footer_style = ftui::Style::new().dim().fg(self.palette.muted);
         Paragraph::new(Text::from_lines([ftui::text::Line::styled(
-            PICKER_HINT,
+            if matches!(picker.kind, PickerKind::Model) {
+                "#image #think #free #local · Enter apply · Esc close"
+            } else {
+                PICKER_HINT
+            },
             footer_style,
         )]))
         .render(regions.footer, frame);
@@ -13600,14 +13665,29 @@ pub(crate) async fn run_set_thinking_command(
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
     let mut selected = false;
+    // The model's own list is the single source of what it accepts.
+    let levels = handle
+        .session()
+        .current_model_entry()
+        .map(|entry| entry.available_thinking_levels());
     let msg = match level {
         None => match handle.state().await {
-            Ok(state) => PiMsg::System(format!(
-                "Thinking level: {}",
-                thinking_level_label(handle, state.thinking_level)
-            )),
+            Ok(state) => {
+                let mut text = format!(
+                    "Thinking level: {}",
+                    thinking_level_label(handle, state.thinking_level)
+                );
+                if let Some(levels) = &levels {
+                    text.push_str(&format!("\nAvailable: {}", thinking_levels_label(levels)));
+                }
+                PiMsg::System(text)
+            }
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
+        Some(level) if levels.as_ref().is_some_and(|levels| !levels.contains(&level)) => {
+            let levels = levels.unwrap_or_default();
+            PiMsg::AgentError(unsupported_thinking_level(level, &levels))
+        }
         Some(level) => match handle.set_thinking_level(level).await {
             Ok(()) => {
                 selected = true;
@@ -15208,8 +15288,8 @@ pub struct FtuiSettings {
     pub hide_thinking_block: bool,
     /// The `doubleEscapeAction` setting.
     pub double_escape_action: DoubleEscapeAction,
-    /// Model display names by `provider/model-id`, for the `/model` picker.
-    pub model_names: HashMap<String, String>,
+    /// Launch catalog for the `/model` picker.
+    pub model_catalog: Vec<ModelPickerInfo>,
     /// `--plan-mode`: start in planning, as the classic stack does.
     pub start_in_plan_mode: bool,
     /// Explicit planning role: CLI `--plan` overrides `modelRoles.plan`.
@@ -15327,7 +15407,7 @@ pub fn run(
         title_client,
         hide_thinking_block,
         double_escape_action,
-        model_names,
+        model_catalog,
         start_in_plan_mode,
         plan_model_spec,
         plan_disabled_providers,
@@ -16447,7 +16527,6 @@ pub fn run(
         .with_current_ask(current_ask)
         .with_palette(FtuiPalette::from_theme(theme))
         .with_available_models(available_models)
-        .with_model_names(model_names)
         .with_restart_request(Arc::clone(&restart_requested))
         .with_available_sessions(available_sessions)
         .with_resume_scope(resume_cwd, resume_session_dir)
@@ -16459,6 +16538,7 @@ pub fn run(
         .with_autocomplete(autocomplete)
         .with_file_argument_context(file_arguments)
         .with_ext_reply_channel(ext_reply_tx);
+    model.set_model_catalog(model_catalog);
     if let Some(server) = &web_server {
         model = model.with_web_remote(
             server.bridge(),
@@ -39430,6 +39510,232 @@ mod tests {
         for action in AppAction::all() {
             assert!(!crate::keybindings::is_inert_on_ftui(*action));
         }
+    }
+
+    fn picker_info(
+        id: &str,
+        name: &str,
+        images: bool,
+        levels: &[crate::model::ThinkingLevel],
+    ) -> ModelPickerInfo {
+        ModelPickerInfo {
+            id: id.into(),
+            name: name.into(),
+            images,
+            levels: levels.to_vec(),
+        }
+    }
+
+    fn picker_catalog() -> Vec<ModelPickerInfo> {
+        use crate::model::ThinkingLevel::{High, Low, Off};
+        vec![
+            picker_info("anthropic/claude-opus-5", "Claude Opus", true, &[Off, Low, High]),
+            picker_info("anthropic/claude-haiku-5", "Claude Haiku", false, &[Off]),
+            picker_info("openai/gpt-5-free", "GPT Five", true, &[Low, High]),
+            picker_info("ollama/llama3", "Llama", false, &[Off]),
+        ]
+    }
+
+    fn catalog_model() -> (PiFtuiModel, mpsc::Receiver<UiCommand>) {
+        let (_tx, mut model) = new_model();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        model = model.with_submit_channel(submit_tx);
+        model.set_model_catalog(picker_catalog());
+        (model, submit_rx)
+    }
+
+    fn shown_ids(model: &PiFtuiModel) -> Vec<String> {
+        let picker = model.picker.as_ref().expect("picker open");
+        picker.shown.iter().map(|&i| picker.values[i].clone()).collect()
+    }
+
+    #[test]
+    fn several_words_are_anded_over_id_and_name() {
+        let info = picker_catalog().remove(0);
+        let row = "anthropic/claude-opus-5 \u{b7} Claude Opus";
+        let matches = |query| picker_model_matches(query, &info.id, row, Some(&info));
+        assert!(matches("claude opus"));
+        assert!(matches("opus anthropic"));
+        assert!(!matches("claude haiku"));
+        assert!(!matches("opus zzz"));
+        let unnamed = |query| picker_model_matches(query, &info.id, &info.id, Some(&info));
+        assert!(unnamed("claude opus"));
+        assert!(!unnamed("claude haiku"));
+    }
+
+    #[test]
+    fn each_hash_filter_and_an_unknown_tag() {
+        let (mut model, _submit) = catalog_model();
+        for (query, expected) in [
+            ("#image", vec!["anthropic/claude-opus-5", "openai/gpt-5-free"]),
+            ("#think", vec!["anthropic/claude-opus-5", "openai/gpt-5-free"]),
+            ("#free", vec!["openai/gpt-5-free"]),
+            ("#local", vec!["ollama/llama3"]),
+            ("#IMAGE #free", vec!["openai/gpt-5-free"]),
+            ("#tag", vec![]),
+            ("#image #local", vec![]),
+        ] {
+            model.route_model_command(query);
+            assert_eq!(shown_ids(&model), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn model_words_open_the_picker_filtered_and_an_exact_id_switches() {
+        let (mut model, submit) = catalog_model();
+        model.route_model_command("claude opus");
+        assert_eq!(model.picker.as_ref().unwrap().query, "claude opus");
+        assert_eq!(shown_ids(&model), ["anthropic/claude-opus-5"]);
+        model.route_model_command("#image #think");
+        assert_eq!(model.picker.as_ref().unwrap().query, "#image #think");
+        assert!(submit.try_recv().is_err());
+
+        model.picker = None;
+        model.route_model_command("openai/gpt-5-free");
+        assert!(model.picker.is_none());
+        assert_eq!(
+            submit.try_recv().expect("switch"),
+            UiCommand::SetModel {
+                provider: "openai".into(),
+                model: "gpt-5-free".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_word_opens_the_picker_filtered() {
+        let (mut model, submit) = catalog_model();
+        model.route_model_command("claude");
+        assert_eq!(model.picker.as_ref().unwrap().query, "claude");
+        assert_eq!(shown_ids(&model).len(), 2);
+        assert!(submit.try_recv().is_err());
+        // A word that names one model still switches at once.
+        model.picker = None;
+        model.route_model_command("haiku");
+        assert!(model.picker.is_none());
+        assert!(matches!(submit.try_recv(), Ok(UiCommand::SetModel { .. })));
+    }
+
+    #[test]
+    fn a_catalog_refresh_keeps_the_typed_filter() {
+        let (mut model, _submit) = catalog_model();
+        model.route_model_command("");
+        model.picker.as_mut().unwrap().push_query_str("claude");
+        assert_eq!(shown_ids(&model).len(), 2);
+        let mut refreshed = picker_catalog();
+        refreshed.push(picker_info("anthropic/claude-sonnet-5", "Claude Sonnet", false, &[]));
+        let _ = model.handle_agent(PiMsg::ModelCatalog(refreshed));
+        assert_eq!(model.picker.as_ref().unwrap().query, "claude");
+        assert_eq!(shown_ids(&model).len(), 3);
+    }
+
+    #[test]
+    fn an_unsupported_level_suffix_changes_nothing_and_a_supported_one_switches() {
+        let (mut model, submit) = catalog_model();
+        model.route_model_command("anthropic/claude-haiku-5:high");
+        assert!(submit.try_recv().is_err(), "nothing is sent");
+        assert!(model.busy.is_none());
+        let last = model.transcript.last().expect("error shown");
+        assert_eq!(last.role, EntryRole::Error);
+        assert_eq!(
+            last.text,
+            "Unsupported thinking level: high. Available: off"
+        );
+
+        model.route_model_command("anthropic/claude-opus-5:low");
+        assert_eq!(
+            submit.try_recv().expect("switch"),
+            UiCommand::SetModel {
+                provider: "anthropic".into(),
+                model: "claude-opus-5".into(),
+            }
+        );
+        assert_eq!(
+            submit.try_recv().expect("level"),
+            UiCommand::SetThinking(Some(crate::model::ThinkingLevel::Low))
+        );
+    }
+
+    fn thinking_handle(
+        reasoning: bool,
+    ) -> (
+        asupersync::runtime::Runtime,
+        crate::sdk::AgentSessionHandle,
+        crate::models::ModelEntry,
+    ) {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth = crate::auth::AuthStorage::load(dir.path().join("auth.json")).expect("auth");
+        let registry = crate::models::ModelRegistry::load(&auth, None);
+        let entry = registry
+            .models()
+            .iter()
+            .find(|entry| entry.model.provider == "openai" && entry.model.reasoning == reasoning)
+            .cloned()
+            .expect("openai catalog model");
+        let provider = Arc::new(crate::providers::openai::OpenAIProvider::new(
+            entry.model.id.clone(),
+        ));
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        handle.session_mut().set_model_registry(registry);
+        (runtime, handle, entry)
+    }
+
+    #[test]
+    fn an_unsupported_think_level_is_refused_and_the_level_stays() {
+        use crate::model::ThinkingLevel::Minimal;
+        let (runtime, mut handle, _entry) = thinking_handle(false);
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        let before = handle.thinking_level();
+        let selected = runtime.block_on(run_set_thinking_command(
+            &mut handle,
+            Some(Minimal),
+            &agent_tx,
+        ));
+        assert!(!selected);
+        assert_eq!(handle.thinking_level(), before);
+        let Ok(PiMsg::AgentError(message)) = agent_rx.try_recv() else {
+            panic!("no error sent");
+        };
+        assert_eq!(
+            message,
+            "Unsupported thinking level: minimal. Available: off"
+        );
+    }
+
+    #[test]
+    fn think_lists_the_levels_of_the_model() {
+        let (runtime, mut handle, entry) = thinking_handle(true);
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        runtime.block_on(run_set_thinking_command(&mut handle, None, &agent_tx));
+        let Ok(PiMsg::System(message)) = agent_rx.try_recv() else {
+            panic!("no listing sent");
+        };
+        let levels = entry
+            .available_thinking_levels()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(message.ends_with(&format!("Available: {levels}")), "{message}");
     }
 }
 

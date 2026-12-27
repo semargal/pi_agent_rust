@@ -2955,26 +2955,13 @@ async fn run(
         // builds its model list: without it the setting was silently
         // ignored on this frontend and every catalog provider still
         // appeared in the picker.
-        let ftui_models =
-            pi::app::model_choices_for_workspace(model_registry.get_available(), &config, &cwd)
-                .into_iter()
-                .map(|entry| {
-                    (
-                        format!("{}/{}", entry.model.provider, entry.model.id),
-                        entry.model.name,
-                    )
-                })
-                .collect::<Vec<_>>();
-        // The picker shows each model's display name beside its identity
-        // (GH #214); switching still uses the identity.
-        let ftui_model_names = ftui_models
-            .iter()
-            .cloned()
-            .collect::<std::collections::HashMap<_, _>>();
-        let ftui_models = ftui_models
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
+        let model_catalog = pi::app::model_choices_for_workspace(
+            model_registry.get_available(), &config, &cwd,
+        )
+        .into_iter()
+        .map(pi::interactive::ModelPickerInfo::from)
+        .collect::<Vec<_>>();
+        let ftui_models = model_catalog.iter().map(|row| row.id.clone()).collect();
         // /resume picker entries: this cwd's saved sessions, newest first
         // (same index the session picker uses). Failures degrade to an
         // empty list — /resume then reports "no saved sessions".
@@ -3005,7 +2992,7 @@ async fn run(
                 // the classic stack does, so it reads the same setting.
                 gh_path: config.gh_path.clone(),
                 hide_thinking_block: config.hide_thinking_block.unwrap_or(false),
-                model_names: ftui_model_names,
+                model_catalog,
                 start_in_plan_mode: cli.plan_mode,
                 plan_model_spec: cli.plan.clone().or_else(|| {
                     config

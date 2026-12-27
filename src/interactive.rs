@@ -2346,6 +2346,27 @@ pub struct FtuiStatusSnapshot {
     pub session_name: String,
 }
 
+/// Picker metadata projected from the admitted catalog without credentials.
+#[derive(Debug, Clone)]
+pub struct ModelPickerInfo {
+    pub id: String,
+    pub name: String,
+    pub images: bool,
+    pub levels: Vec<crate::model::ThinkingLevel>,
+}
+
+impl From<crate::models::ModelEntry> for ModelPickerInfo {
+    fn from(entry: crate::models::ModelEntry) -> Self {
+        let levels = entry.available_thinking_levels();
+        Self {
+            id: format!("{}/{}", entry.model.provider, entry.model.id),
+            name: entry.model.name,
+            images: entry.model.input.contains(&crate::provider::InputType::Image),
+            levels,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PiMsg {
     /// Agent started processing.
@@ -2419,7 +2440,7 @@ pub enum PiMsg {
     AutocompleteCatalog(crate::autocomplete::AutocompleteCatalog),
     /// Live model identities and display names after extension registration or
     /// session replacement. No credentials or provider options enter the UI.
-    ModelCatalog(Vec<(String, String)>),
+    ModelCatalog(Vec<ModelPickerInfo>),
     /// Atomically replace reloaded prompt/skill bodies and their completion
     /// catalog. Side-command routing must use the same loader as the driver.
     ResourcesReloadedWithCatalog {
