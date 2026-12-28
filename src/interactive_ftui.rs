@@ -3118,7 +3118,6 @@ impl PiFtuiModel {
 
     fn new_input_editor() -> TextArea {
         TextArea::new()
-            .with_placeholder("Type a message (Enter to send, Alt+Enter for newline)")
             .with_focus(true)
             .with_soft_wrap(true)
     }
@@ -19960,8 +19959,8 @@ mod tests {
         );
         assert!(rendered.contains("pi · ready"), "frame missing header");
         assert!(
-            rendered.contains("Type a message"),
-            "frame missing input placeholder: {rendered:?}"
+            !rendered.contains("Type a message"),
+            "an empty input shows only the prompt mark: {rendered:?}"
         );
     }
 
@@ -40083,7 +40082,7 @@ mod tests {
             let rows = prompt_rows(&sim, 30);
             let marked: Vec<_> = rows.iter().filter(|row| row.contains('❯')).collect();
             assert_eq!(marked.len(), 1, "{draft:?}: {rows:?}");
-            // An empty draft shows the placeholder after the mark.
+            // An empty draft shows nothing after the mark.
             assert!(marked[0].starts_with(&format!("❯ {draft}")), "{marked:?}");
         }
     }
