@@ -72,6 +72,7 @@ mod console_input;
 mod goal_control;
 mod helix;
 mod info_commands;
+pub mod options;
 mod queued_compaction;
 pub mod session_pins;
 mod settings;
@@ -329,6 +330,10 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Key hint shown in the footer while a picker overlay is open.
 const PICKER_HINT: &str = "type to filter · ↑/↓ navigate · Enter apply · Esc close";
+
+/// The options screen: one short title, one line of help (40 columns).
+const FIRST_START_TITLE: &str = "Optional features · change in /settings";
+const FIRST_START_HINT: &str = "↑↓ pick · ←→ set · Enter save · Esc skip";
 
 /// Loop-lag budget. A single `update()` or `view()` call that holds the event
 /// loop this long has stalled it: input sits unread, agent deltas queue, and
@@ -1690,6 +1695,7 @@ impl PickerOverlay {
             PickerKind::Theme
             | PickerKind::Settings
             | PickerKind::SettingValue(_)
+            | PickerKind::FirstStart
             | PickerKind::Session
             | PickerKind::Rewind
             | PickerKind::ForkFrom
@@ -1786,6 +1792,9 @@ enum PickerKind {
     /// Driver-backed preferences, followed by one setting's validated values.
     Settings,
     SettingValue(SettingsKey),
+    /// The once-only options screen (`options::Offer`): the rows change in
+    /// place; Enter saves them all, Esc keeps the defaults.
+    FirstStart,
     /// Model picker (`/model` with no arguments): items are
     /// `provider/model-id` strings; selection routes `UiCommand::SetModel`.
     Model,
@@ -2005,6 +2014,9 @@ pub enum UiCommand {
     Settings,
     /// Save one preference, then apply it to the existing live session.
     SetSetting { key: SettingsKey, value: String },
+    /// The options screen closed: save these choices (none for Esc) and
+    /// record that it was offered.
+    SaveOptions { choices: Vec<(SettingsKey, String)> },
     /// Save the theme `/theme` just applied (a name or theme spec) as the
     /// `theme` setting.
     SaveTheme { spec: String },
@@ -2477,6 +2489,9 @@ pub struct PiFtuiModel {
     /// Last driver-confirmed preferences; never updated optimistically.
     settings_snapshot: Option<SettingsSnapshot>,
     settings_pending: bool,
+    /// The options screen still owed to this run. Taken when it is closed, so
+    /// it never returns; the driver records that it was offered.
+    first_start: Option<options::Offer>,
     /// `provider/model-id` entries for the `/model` picker (from the launch
     /// path's model registry; empty when unset).
     available_models: Vec<String>,
@@ -3080,6 +3095,7 @@ impl PiFtuiModel {
             palette: FtuiPalette::default(),
             picker: None,
             settings_snapshot: None,
+            first_start: None,
             settings_pending: false,
             available_models: Vec::new(),
             model_names: HashMap::new(),
@@ -3465,6 +3481,136 @@ impl PiFtuiModel {
         self
     }
 
+    /// Offer the once-only options screen when the UI is free (`None`: no
+    /// screen this run).
+    #[must_use]
+    pub fn with_first_start(mut self, offer: Option<options::Offer>) -> Self {
+        self.first_start = offer;
+        self
+    }
+
+    /// Turn the Helix keys on or off in the running UI. On starts in insert
+    /// mode; off returns the normal keys, the bar cursor and no mode label.
+    /// The draft is kept either way.
+    fn set_helix_keys(&mut self, on: bool) {
+        match (on, self.helix.is_some()) {
+            (true, false) => self.helix = Some(helix::Helix::new(helix::Mode::Insert)),
+            (false, true) => {
+                self.helix = None;
+                self.escape_chord = Default::default();
+                // A selection made in Select mode must not outlive the mode.
+                let caret = self.input.cursor_byte();
+                self.input.set_caret_bytes(caret, None);
+                if self.cursor_shape != CursorShape::Bar && !self.suspending {
+                    self.write_cursor_shape(CursorShape::Bar);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Turn next-message suggestions on or off in the running UI. Off stops a
+    /// running request and removes the shown text; on starts with the next
+    /// answer.
+    fn set_suggestions(&mut self, on: bool) {
+        self.suggest.enabled = on;
+        if !on {
+            self.drop_suggestion();
+        }
+    }
+
+    /// The driver's answer to the options screen: its choices are in force.
+    fn options_saved(&mut self, snapshot: SettingsSnapshot, warning: Option<String>) {
+        self.set_helix_keys(snapshot.helix_keys);
+        self.set_suggestions(snapshot.suggest_next);
+        self.settings_snapshot = Some(snapshot);
+        if let Some(warning) = warning {
+            self.push_entry(EntryRole::Error, sanitize(&warning).into_owned());
+        }
+    }
+
+    /// Open the options screen once the UI is idle and nothing else is open.
+    fn reconcile_first_start(&mut self) {
+        if self.first_start.is_some() && self.picker.is_none() && self.editor_free() {
+            self.open_first_start_picker(0);
+        }
+    }
+
+    fn open_first_start_picker(&mut self, selected: usize) {
+        let Some(offer) = &self.first_start else {
+            return;
+        };
+        let rows = offer.rows().len();
+        let items = (0..rows).map(|row| offer.line(row)).collect();
+        let mut picker = PickerOverlay::new(
+            FIRST_START_TITLE,
+            items,
+            vec![String::new(); rows],
+            PickerKind::FirstStart,
+        );
+        picker.selected = selected.min(rows.saturating_sub(1));
+        self.picker = Some(picker);
+    }
+
+    /// Keys of the options screen. Up/Down (and j/k) choose the row,
+    /// Left/Right/Space change it, Enter saves, Esc skips. Other keys do
+    /// nothing, so typing never filters the three rows.
+    fn handle_first_start_key(&mut self, key: &ftui::KeyEvent) {
+        let selected = self.picker.as_ref().map_or(0, |picker| picker.selected);
+        if key.modifiers.is_empty() {
+            let set = match key.code {
+                KeyCode::Left => Some(Some(false)),
+                KeyCode::Right => Some(Some(true)),
+                KeyCode::Char(' ') => Some(None),
+                _ => None,
+            };
+            if let Some(set) = set {
+                if let Some(offer) = self.first_start.as_mut() {
+                    match set {
+                        Some(on) => offer.set(selected, on),
+                        None => offer.toggle(selected),
+                    }
+                }
+                self.open_first_start_picker(selected);
+                return;
+            }
+        }
+        match self.picker_action(key) {
+            Some(AppAction::SelectUp) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+            }
+            Some(AppAction::SelectDown) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+                }
+            }
+            Some(AppAction::SelectConfirm) => self.finish_first_start(true),
+            Some(AppAction::SelectCancel) => self.finish_first_start(false),
+            _ => {}
+        }
+    }
+
+    /// Close the screen for good. The driver records that it was offered
+    /// (Enter and Esc alike) and, on Enter, saves what was chosen.
+    fn finish_first_start(&mut self, save: bool) {
+        let Some(offer) = self.first_start.take() else {
+            return;
+        };
+        self.picker = None;
+        let choices = if save {
+            offer
+                .choices()
+                .into_iter()
+                .map(|(key, value)| (key, value.to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.send_settings_command(UiCommand::SaveOptions { choices });
+    }
+
     /// The browser mirror must not carry the dim suggestion text.
     fn suggest_hides_web_input(&self) -> bool {
         self.suggest
@@ -3485,12 +3631,17 @@ impl PiFtuiModel {
     /// The editor is idle and empty, nothing else owns it, and no turn
     /// follows by itself.
     fn suggestion_allowed(&self) -> bool {
+        self.suggest.enabled && self.editor_free()
+    }
+
+    /// Startup is done and nothing else holds the screen or the editor: no
+    /// login, card, picker, resume, turn or other overlay.
+    fn editor_free(&self) -> bool {
         let queued = self.live_turn_control().is_some_and(|control| {
             let snapshot = control.snapshot();
             snapshot.pending_steering + snapshot.pending_follow_up > 0
         });
-        self.suggest.enabled
-            && self.state == AgentUiState::Ready
+        self.state == AgentUiState::Ready
             && self.displayed_session_id.is_some()
             && self.input.is_empty()
             && self.input_active()
@@ -5178,6 +5329,8 @@ impl PiFtuiModel {
                         self.autocomplete.max_visible = snapshot.autocomplete_rows;
                         self.autocomplete.close();
                     }
+                    Some(SettingsKey::InputKeys) => self.set_helix_keys(snapshot.helix_keys),
+                    Some(SettingsKey::SuggestNext) => self.set_suggestions(snapshot.suggest_next),
                     _ => {}
                 }
                 if matches!(
@@ -5198,6 +5351,7 @@ impl PiFtuiModel {
                     self.open_settings_picker();
                 }
             }
+            PiMsg::OptionsSaved { snapshot, warning } => self.options_saved(snapshot, warning),
             PiMsg::MessagePicker { .. }
                 if self.handoff_in_progress()
                     || self.compaction_request.is_some()
@@ -7092,6 +7246,14 @@ impl PiFtuiModel {
         if self.picker.is_none() {
             return;
         }
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::FirstStart)
+        {
+            self.handle_first_start_key(key);
+            return;
+        }
         let Some(action) = self.picker_action(key) else {
             // gh #244: anything that is not a picker action edits the
             // filter. Shift is allowed so capitals and symbols type.
@@ -7259,6 +7421,8 @@ impl PiFtuiModel {
 
     fn apply_picker_choice(&mut self, kind: PickerKind, choice: &str) {
         match kind {
+            // Closed by `finish_first_start`, never through a single choice.
+            PickerKind::FirstStart => {}
             PickerKind::Settings => {
                 let Some(key) = SettingsKey::parse(choice) else {
                     return;
@@ -8314,7 +8478,15 @@ impl PiFtuiModel {
                     self.last_ctrl_c = Some(std::time::Instant::now());
                     if self.picker.is_some() {
                         // An open picker is what the first press dismisses;
-                        // the draft behind it is not touched.
+                        // the draft behind it is not touched. The options
+                        // screen counts as skipped, so it does not return.
+                        if self
+                            .picker
+                            .as_ref()
+                            .is_some_and(|picker| picker.kind == PickerKind::FirstStart)
+                        {
+                            self.finish_first_start(false);
+                        }
                         self.picker = None;
                     } else {
                         self.input.set_text("");
@@ -10326,6 +10498,7 @@ impl Model for PiFtuiModel {
         self.discard_stale_image_pastes();
         self.close_stale_autocomplete();
         self.reconcile_suggestion();
+        self.reconcile_first_start();
         self.reconcile_browser_session();
         // Reset as soon as ownership changes, even if a modal opens and
         // closes without receiving a mouse event between those updates.
@@ -10556,6 +10729,8 @@ impl PiFtuiModel {
         Paragraph::new(Text::from_lines([ftui::text::Line::styled(
             if matches!(picker.kind, PickerKind::Model) {
                 "#image #think #free #local · Enter apply · Esc close"
+            } else if matches!(picker.kind, PickerKind::FirstStart) {
+                FIRST_START_HINT
             } else {
                 PICKER_HINT
             },
@@ -13460,6 +13635,7 @@ fn adopt_stored_credentials(
 /// Handle a model switch in the driver, reporting the outcome to the UI.
 pub(crate) async fn run_set_model_command(
     handle: &mut crate::sdk::AgentSessionHandle,
+    prefs: &std::path::Path,
     provider: &str,
     model: &str,
     thinking: Option<crate::model::ThinkingLevel>,
@@ -13472,7 +13648,7 @@ pub(crate) async fn run_set_model_command(
     let selected = result.is_ok();
     // An explicit level from `/model id:level` wins over the saved one.
     if selected && thinking.is_none() {
-        Box::pin(restore_thinking(handle, agent_tx)).await;
+        Box::pin(restore_thinking(prefs, handle, agent_tx)).await;
     }
     let msg = match result {
         Ok(()) => {
@@ -13495,22 +13671,73 @@ pub(crate) async fn run_set_model_command(
     selected
 }
 
+/// A fresh session holds model and thinking entries but no conversation, so
+/// replacing it loses nothing.
+fn has_no_messages(session: &crate::session::Session) -> bool {
+    !session
+        .entries
+        .iter()
+        .any(|entry| matches!(entry, crate::session::SessionEntry::Message(_)))
+}
+
+/// The Claude Code switch changed: update the extension list that new and
+/// reloaded sessions use, say what is missing, and tell the driver whether to
+/// reload now. Off deletes nothing; the provider unloads on the next reload.
+async fn apply_claude_switch(
+    on: bool,
+    global_dir: &std::path::Path,
+    problem: Option<String>,
+    template: &mut crate::sdk::SessionOptions,
+    handle: &crate::sdk::AgentSessionHandle,
+    agent_tx: &Sender<PiMsg>,
+) -> bool {
+    let base = crate::claude_code::without_bundle(
+        std::mem::take(&mut template.extension_paths),
+        global_dir,
+    );
+    if on && crate::claude_code::user_extension_provides(&base) {
+        template.extension_paths = base;
+        let _ = agent_tx.send(PiMsg::System(String::from(
+            "Claude Code provider: your own claude-code extension is used; the bundled one stays unused.",
+        )));
+        return false;
+    }
+    let (paths, warning) = crate::claude_code::with_bundle(base, on, global_dir);
+    template.extension_paths = paths;
+    if let Some(warning) = warning {
+        let _ = agent_tx.send(PiMsg::AgentError(warning));
+        return false;
+    }
+    // Reloading replaces the session. It is safe when nothing would be lost:
+    // an empty conversation, or one that is saved.
+    let can_reload = handle
+        .with_session(|session| {
+            session.path.as_ref().is_some_and(|path| path.exists()) || has_no_messages(session)
+        })
+        .await
+        .unwrap_or(false);
+    let follow = options::claude_follow_up(on, problem.as_deref(), can_reload);
+    let _ = agent_tx.send(PiMsg::System(follow.message));
+    follow.reload
+}
+
 /// A model the user chose with `/model` or the picker: switch, then keep it as
 /// the default for the next launch. A failed save leaves the switch in place.
 async fn run_user_model_switch(
     handle: &mut crate::sdk::AgentSessionHandle,
+    prefs: &std::path::Path,
     settings: &mut settings::SettingsController,
     provider: &str,
     model: &str,
     thinking: Option<crate::model::ThinkingLevel>,
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
-    if !run_set_model_command(handle, provider, model, thinking, agent_tx).await {
+    if !run_set_model_command(handle, prefs, provider, model, thinking, agent_tx).await {
         return false;
     }
     // An explicit level is this model's preference, as `/think` makes it.
     if thinking.is_some() {
-        remember_thinking(handle, agent_tx);
+        remember_thinking(prefs, handle, agent_tx);
     }
     // The registry's canonical identity, not the spelling the user typed.
     let (provider, model) = handle.session().current_model_entry().map_or_else(
@@ -14281,20 +14508,28 @@ fn run_fast_command(
 
 /// One atomic preference per provider/model so concurrent terminals using
 /// different models never overwrite each other's choices. Model IDs can
-/// contain slashes and must not become filesystem paths.
-fn thinking_preference_path(handle: &crate::sdk::AgentSessionHandle) -> std::path::PathBuf {
+/// contain slashes and must not become filesystem paths. `global_dir` is
+/// passed in, so tests use a temp folder, never the real config.
+fn thinking_preference_path(
+    global_dir: &std::path::Path,
+    handle: &crate::sdk::AgentSessionHandle,
+) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     let (provider, model) = handle.model();
     let id = Sha256::digest(format!("{provider}\0{model}").as_bytes());
-    crate::config::Config::global_dir()
+    global_dir
         .join("thinking-levels")
         .join(crate::package_manager::hex_encode(&id))
 }
 
-fn remember_thinking(handle: &crate::sdk::AgentSessionHandle, agent_tx: &Sender<PiMsg>) {
+fn remember_thinking(
+    global_dir: &std::path::Path,
+    handle: &crate::sdk::AgentSessionHandle,
+    agent_tx: &Sender<PiMsg>,
+) {
     let save = || -> std::io::Result<()> {
         use std::io::Write;
-        let path = thinking_preference_path(handle);
+        let path = thinking_preference_path(global_dir, handle);
         let dir = path.parent().expect("preference file has a directory");
         std::fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -14309,8 +14544,12 @@ fn remember_thinking(handle: &crate::sdk::AgentSessionHandle, agent_tx: &Sender<
     }
 }
 
-async fn restore_thinking(handle: &mut crate::sdk::AgentSessionHandle, agent_tx: &Sender<PiMsg>) {
-    let Ok(saved) = std::fs::read_to_string(thinking_preference_path(handle)) else {
+async fn restore_thinking(
+    global_dir: &std::path::Path,
+    handle: &mut crate::sdk::AgentSessionHandle,
+    agent_tx: &Sender<PiMsg>,
+) {
+    let Ok(saved) = std::fs::read_to_string(thinking_preference_path(global_dir, handle)) else {
         return;
     };
     let Ok(level) = saved.trim().parse::<crate::model::ThinkingLevel>() else {
@@ -14344,6 +14583,7 @@ fn thinking_level_label(
 
 pub(crate) async fn run_set_thinking_command(
     handle: &mut crate::sdk::AgentSessionHandle,
+    prefs: &std::path::Path,
     level: Option<crate::model::ThinkingLevel>,
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
@@ -14380,7 +14620,7 @@ pub(crate) async fn run_set_thinking_command(
         Some(level) => match handle.set_thinking_level(level).await {
             Ok(()) => {
                 selected = true;
-                remember_thinking(handle, agent_tx);
+                remember_thinking(prefs, handle, agent_tx);
                 let label = thinking_level_label(handle, handle.thinking_level());
                 PiMsg::System(format!("Thinking level: {label}"))
             }
@@ -14870,6 +15110,7 @@ fn run_scoped_models_command(
 
 async fn run_cycle_model_command(
     handle: &mut crate::sdk::AgentSessionHandle,
+    prefs: &std::path::Path,
     models: &[String],
     forward: bool,
     agent_tx: &Sender<PiMsg>,
@@ -14911,7 +15152,7 @@ async fn run_cycle_model_command(
         )));
         return false;
     };
-    run_set_model_command(handle, provider, model, None, agent_tx).await
+    run_set_model_command(handle, prefs, provider, model, None, agent_tx).await
 }
 
 /// Handle `AppAction::CycleThinkingLevel` (shift+tab): step to the next
@@ -14921,12 +15162,13 @@ async fn run_cycle_model_command(
 /// stacks say the same thing about the same model.
 async fn run_cycle_thinking_command(
     handle: &mut crate::sdk::AgentSessionHandle,
+    prefs: &std::path::Path,
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
     let result = handle.cycle_thinking_level().await;
     let selected = matches!(&result, Ok(Some(_)));
     if selected {
-        remember_thinking(handle, agent_tx);
+        remember_thinking(prefs, handle, agent_tx);
     }
     let msg = match result {
         Ok(Some(level)) => PiMsg::System(format!("Thinking level: {level}")),
@@ -15354,7 +15596,7 @@ async fn reload_session_command(
     let snapshot = handle
         .with_session(|session| {
             let saved = session.path.clone().filter(|path| path.exists());
-            (saved, session.entries.is_empty())
+            (saved, has_no_messages(session))
         })
         .await;
     let (saved, empty) = match snapshot {
@@ -16056,6 +16298,8 @@ pub struct FtuiSettings {
     /// The `prompt_suggestions` setting: a dim next-message suggestion in the
     /// empty input after an answer.
     pub prompt_suggestions: bool,
+    /// The once-only options screen, when this run owes one (`options::plan`).
+    pub first_start: Option<options::Offer>,
     /// Honour `disableMouseCapture` / `--no-mouse-capture` /
     /// `PI_NO_MOUSE_CAPTURE`, which the classic frontend already respects.
     /// With capture on, the terminal routes mouse events to the app and
@@ -16194,6 +16438,7 @@ pub fn run(
         gh_path,
         editor_mode,
         prompt_suggestions,
+        first_start,
         disable_mouse_capture,
         subagent_role_selection,
         cycle_models,
@@ -16285,6 +16530,8 @@ pub fn run(
         }
         .to_string(),
     );
+    // Per-model thinking levels live under the global dir; tests pass a temp one.
+    let prefs_dir = crate::config::Config::global_dir();
     // The default model is a user preference: the global file (or the explicit
     // override), whatever the workspace trust.
     let model_settings_path = if let Some(guard) = &session_options.workspace_trust_guard {
@@ -16431,7 +16678,7 @@ pub fn run(
                     &agent_tx,
                 );
                 if restore_preference {
-                    Box::pin(restore_thinking(&mut handle, &agent_tx)).await;
+                    Box::pin(restore_thinking(&prefs_dir, &mut handle, &agent_tx)).await;
                 }
                 send_conversation_reset(&handle, &agent_tx, "pi interactive stack").await;
                 if let Some(ext_err) = startup_extension_error {
@@ -16468,8 +16715,14 @@ pub fn run(
                 // future sits near clippy's large_futures threshold).
                 let mut login: Option<Box<DriverLogin>> = None;
                 let mut browser_was_active = false;
+                // A Claude Code switch asks for one reload after its command.
+                let mut queued_reload = false;
                 loop {
-                    let received = submit_rx.try_recv();
+                    let received = if std::mem::take(&mut queued_reload) {
+                        Ok(UiCommand::Reload)
+                    } else {
+                        submit_rx.try_recv()
+                    };
                     if let Ok(UiCommand::RemotePrompt { client_id, epoch, prompt }) = &received
                         && (login.is_some()
                             || !remote_prompt_is_plain(prompt)
@@ -16597,7 +16850,7 @@ pub fn run(
                         }
                         Ok(UiCommand::SetModel { provider, model, thinking }) => {
                             if run_user_model_switch(
-                                &mut handle, &mut settings_controller, &provider, &model,
+                                &mut handle, &prefs_dir, &mut settings_controller, &provider, &model,
                                 thinking, &agent_tx,
                             ).await {
                                 plans.forget_model_restore();
@@ -16654,6 +16907,70 @@ pub fn run(
                                     }
                                 };
                             let _ = agent_tx.send(PiMsg::Settings { snapshot, changed });
+                            if changed == Some(SettingsKey::ClaudeProvider) {
+                                let on = value == "on";
+                                queued_reload |= Box::pin(apply_claude_switch(
+                                    on,
+                                    &prefs_dir,
+                                    on.then(|| crate::claude_code::detect_from_env().problem())
+                                        .flatten(),
+                                    &mut resume_template,
+                                    &handle,
+                                    &agent_tx,
+                                ))
+                                .await;
+                                if !on {
+                                    // A saved Claude default cannot start
+                                    // without the provider.
+                                    let own = crate::claude_code::user_extension_provides(
+                                        &resume_template.extension_paths,
+                                    );
+                                    match settings_controller.clear_claude_default(own) {
+                                        Ok(true) => {
+                                            if let Some(source) = &mut resource_source {
+                                                source.config = settings_controller.config().clone();
+                                            }
+                                            let _ = agent_tx.send(PiMsg::System(String::from(
+                                                "Your saved default model was a Claude model, so it was cleared. Choose another with /model.",
+                                            )));
+                                        }
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            let _ = agent_tx.send(PiMsg::AgentError(format!(
+                                                "The saved default model is a Claude model and could not be cleared: {err}. The next start may fail until you change it.",
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(UiCommand::SaveOptions { choices }) => {
+                            let pairs: Vec<(SettingsKey, &str)> = choices
+                                .iter()
+                                .map(|(key, value)| (*key, value.as_str()))
+                                .collect();
+                            let (snapshot, error) =
+                                settings_controller.save_first_start(&mut handle, &pairs);
+                            if let Some(source) = &mut resource_source {
+                                source.config = settings_controller.config().clone();
+                            }
+                            let warning = error.map(|err| {
+                                format!(
+                                    "Options could not be saved: {err}. They apply to this session only."
+                                )
+                            });
+                            let _ = agent_tx.send(PiMsg::OptionsSaved { snapshot, warning });
+                            if choices.contains(&(SettingsKey::ClaudeProvider, String::from("on"))) {
+                                queued_reload |= Box::pin(apply_claude_switch(
+                                    true,
+                                    &prefs_dir,
+                                    crate::claude_code::detect_from_env().problem(),
+                                    &mut resume_template,
+                                    &handle,
+                                    &agent_tx,
+                                ))
+                                .await;
+                            }
                         }
                         Ok(UiCommand::SaveTheme { spec }) => {
                             match settings_controller.save_theme(&spec) {
@@ -17081,12 +17398,12 @@ pub fn run(
                             run_rewind_command(&mut handle, &entry_id, &agent_tx).await;
                         }
                         Ok(UiCommand::SetThinking(level)) => {
-                            if run_set_thinking_command(&mut handle, level, &agent_tx).await {
+                            if run_set_thinking_command(&mut handle, &prefs_dir, level, &agent_tx).await {
                                 plans.forget_model_restore();
                             }
                         }
                         Ok(UiCommand::CycleThinking) => {
-                            if run_cycle_thinking_command(&mut handle, &agent_tx).await {
+                            if run_cycle_thinking_command(&mut handle, &prefs_dir, &agent_tx).await {
                                 plans.forget_model_restore();
                             }
                         }
@@ -17105,7 +17422,7 @@ pub fn run(
                             } else {
                                 &driver_available_models
                             };
-                            if run_cycle_model_command(&mut handle, models, forward, &agent_tx)
+                            if run_cycle_model_command(&mut handle, &prefs_dir, models, forward, &agent_tx)
                                 .await
                             {
                                 plans.forget_model_restore();
@@ -17352,6 +17669,7 @@ pub fn run(
         .with_goal_events(goal_rx)
         .with_btw_client(btw_client)
         .with_prompt_suggestions(prompt_suggestions, suggest_control)
+        .with_first_start(first_start)
         .with_ask_reply_channel(ask_reply_tx)
         .with_current_ask(current_ask)
         .with_palette(FtuiPalette::from_theme(theme))
@@ -18046,11 +18364,12 @@ mod tests {
         model.web_remote.as_mut().unwrap().panel_open = false;
         let secret = "opaque-credential-ABC123-very-long-value-XYZ987";
         model.push_entry(EntryRole::Assistant, secret.to_string());
-        let _ = frame_with_cursor(&model, 20, 6);
+        // Tall enough for the prompt rows of this layout and the wrapped tail.
+        let _ = frame_with_cursor(&model, 20, 10);
         // The same unchanged transcript revision must be screened again
         // when the session learns a new opaque credential.
         bridge.remember_secrets(vec![secret.to_string()]);
-        let (local, _) = frame_with_cursor(&model, 20, 6);
+        let (local, _) = frame_with_cursor(&model, 20, 10);
         assert!(local.contains("XYZ987"));
         assert!(!bridge.frame_after(0).unwrap().data.contains("XYZ987"));
 
@@ -18831,9 +19150,12 @@ mod tests {
                 sim.model().error_banner.as_deref(),
                 Some("suspend/resume: terminal unavailable")
             );
-            let _ = frame_with_cursor(sim.model(), 30, 12);
-            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 10));
-            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 10));
+            let (frame, _) = frame_with_cursor(sim.model(), 30, 12);
+            // Click on the first letter of the draft, wherever the layout
+            // puts the prompt row.
+            let (x, y) = locate(&frame, "partial answer");
+            sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
             type_str(&mut sim, "X");
             assert_eq!(sim.model().input.text(), "Xpartial answer");
         }
@@ -20048,6 +20370,18 @@ mod tests {
         assert!(sim.is_running());
     }
 
+    /// Column and row where `needle` starts in a flattened frame.
+    fn locate(frame: &str, needle: &str) -> (u16, u16) {
+        let rows: Vec<&str> = frame.lines().collect();
+        let y = rows
+            .iter()
+            .rposition(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not in\n{frame}"));
+        let line = rows[y];
+        let x = line.find(needle).map_or(0, |at| line[..at].chars().count());
+        (u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
+    }
+
     /// Flatten a captured frame to plain text, one row per line.
     fn buffer_text(buf: &ftui::Buffer, width: u16, height: u16) -> String {
         let mut out = String::new();
@@ -20609,10 +20943,12 @@ mod tests {
         model.input.set_text("/he");
         let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
         sim.init();
-        let _ = frame_with_cursor(sim.model(), 20, 12);
+        let (frame, _) = frame_with_cursor(sim.model(), 20, 12);
         assert!(!sim.model().completion_visible());
-        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 10));
-        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 10));
+        // The prompt row and mark moved with the layout: click on the "e".
+        let (x, y) = locate(&frame, "/he");
+        sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), x + 2, y));
+        sim.inject_event(mouse(MouseEventKind::Up(MouseButton::Left), x + 2, y));
         assert_eq!(sim.model().input.text(), "/he");
         assert_eq!(sim.model().input.cursor().grapheme, 2);
         assert!(sim.model().completion_visible());
@@ -21319,13 +21655,14 @@ mod tests {
                 crate::sdk::EventListeners::default(),
             );
             let (sender, receiver) = mpsc::channel();
-            assert!(!run_set_thinking_command(&mut handle, None, &sender).await);
+            assert!(!run_set_thinking_command(&mut handle, no_prefs(), None, &sender).await);
             assert!(matches!(
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text == "Thinking level: fixed (always on)"
             ));
             assert!(!run_set_thinking_command(
                 &mut handle,
+                no_prefs(),
                 Some(crate::model::ThinkingLevel::High),
                 &sender,
             )
@@ -21334,7 +21671,7 @@ mod tests {
                 receiver.try_recv().unwrap(),
                 PiMsg::AgentError(text) if text.contains("fixed reasoning")
             ));
-            assert!(!run_cycle_thinking_command(&mut handle, &sender).await);
+            assert!(!run_cycle_thinking_command(&mut handle, no_prefs(), &sender).await);
             assert!(matches!(
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text.contains("fixed (always on)")
@@ -21949,6 +22286,9 @@ mod tests {
             markdown_spacing: crate::config::MarkdownSpacing::Comfortable,
             double_escape: DoubleEscapeAction::Rewind,
             autocomplete_rows: 8,
+            helix_keys: false,
+            suggest_next: false,
+            claude_provider: false,
         }
     }
 
@@ -22271,7 +22611,15 @@ mod tests {
     fn mid_turn_copy_offers_current_text_without_submitting_or_interrupting() {
         let (_agent_tx, rx) = mpsc::channel();
         let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
-        let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx).with_submit_channel(submit_tx));
+        // Mid-turn typing needs a live turn control (`input_active`), as a
+        // running turn has; without one the editor ignores keys.
+        let mut handle = dequeue_test_session();
+        let turn = handle.prompt_controlled(String::from("start"), |_| {});
+        let mut sim = ProgramSimulator::new(
+            PiFtuiModel::new(rx)
+                .with_submit_channel(submit_tx)
+                .with_turn_control(published_turn_control(turn.control())),
+        );
         sim.init();
         sim.model_mut()
             .push_entry(EntryRole::Assistant, String::from("Earlier reply"));
@@ -22288,6 +22636,8 @@ mod tests {
         assert_eq!(model.streaming, "Partial reply\nsecond line");
         assert!(model.state == AgentUiState::Working);
         assert!(submit_rx.try_recv().is_err());
+        assert!(turn.control().snapshot().accepting_input, "the turn is not interrupted");
+        drop(turn);
     }
 
     #[test]
@@ -23211,7 +23561,8 @@ mod tests {
 
             let (events, receiver) = mpsc::channel();
             assert!(
-                !run_set_model_command(&mut handle, &provider, &model, thinking, &events).await
+                !run_set_model_command(&mut handle, no_prefs(), &provider, &model, thinking, &events)
+                    .await
             );
             assert_eq!(handle.model(), original_model);
             assert_eq!(handle.thinking_level(), original_thinking);
@@ -35547,7 +35898,8 @@ mod tests {
                 panic!("explicit model names are validated by the driver");
             };
             assert!(
-                !run_set_model_command(&mut handle, &provider, &model, thinking, &sender).await,
+                !run_set_model_command(&mut handle, no_prefs(), &provider, &model, thinking, &sender)
+                    .await,
                 "a retired model cannot be installed from stale or explicit input"
             );
             let _ = handle.shutdown_owned_resources().await;
@@ -40574,6 +40926,7 @@ mod tests {
         let before = handle.thinking_level();
         let selected = runtime.block_on(run_set_thinking_command(
             &mut handle,
+            no_prefs(),
             Some(Minimal),
             &agent_tx,
         ));
@@ -40592,7 +40945,7 @@ mod tests {
     fn think_lists_the_levels_of_the_model() {
         let (runtime, mut handle, entry) = thinking_handle(true);
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
-        runtime.block_on(run_set_thinking_command(&mut handle, None, &agent_tx));
+        runtime.block_on(run_set_thinking_command(&mut handle, no_prefs(), None, &agent_tx));
         let Ok(PiMsg::System(message)) = agent_rx.try_recv() else {
             panic!("no listing sent");
         };
@@ -41235,6 +41588,23 @@ mod tests {
         tempfile::TempDir,
         String,
     ) {
+        switch_fixture_where(|_| true)
+    }
+
+    /// A path no test may write to: a stray write fails instead of reaching
+    /// the developer's real config folder.
+    fn no_prefs() -> &'static std::path::Path {
+        std::path::Path::new("/proc/rpi-test-no-write/prefs")
+    }
+
+    fn switch_fixture_where(
+        keep: fn(&crate::models::ModelEntry) -> bool,
+    ) -> (
+        asupersync::runtime::Runtime,
+        crate::sdk::AgentSessionHandle,
+        tempfile::TempDir,
+        String,
+    ) {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("runtime");
@@ -41244,7 +41614,7 @@ mod tests {
         let mut entries: Vec<_> = catalog
             .models()
             .iter()
-            .filter(|entry| entry.model.provider == "openai")
+            .filter(|entry| entry.model.provider == "openai" && keep(entry))
             .take(2)
             .cloned()
             .collect();
@@ -41297,7 +41667,7 @@ mod tests {
                 settings::SettingsController::new(crate::config::Config::default(), path.clone(), &handle);
             let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
             assert!(runtime.block_on(run_user_model_switch(
-                &mut handle, &mut settings, "openai", &second, None, &agent_tx
+                &mut handle, dir.path(), &mut settings, "openai", &second, None, &agent_tx
             )));
             let saved: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -41318,7 +41688,7 @@ mod tests {
         let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
         let before = handle.model();
         assert!(!runtime.block_on(run_user_model_switch(
-            &mut handle, &mut settings, "openai", "no-such-model", None, &agent_tx
+            &mut handle, dir.path(), &mut settings, "openai", "no-such-model", None, &agent_tx
         )));
         assert!(!path.exists(), "nothing is written");
         assert_eq!(handle.model(), before);
@@ -41337,13 +41707,582 @@ mod tests {
         );
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, &mut settings, "openai", &second, None, &agent_tx
+            &mut handle, dir.path(), &mut settings, "openai", &second, None, &agent_tx
         )));
         assert_eq!(handle.model().1, second);
         let warned = agent_rx.try_iter().any(|message| {
             matches!(&message, PiMsg::System(text) if text.contains("not saved as the default"))
         });
         assert!(warned, "a warning is shown");
+    }
+
+    fn reasoning_entry(entry: &crate::models::ModelEntry) -> bool {
+        entry.model.reasoning
+            && entry
+                .available_thinking_levels()
+                .contains(&crate::model::ThinkingLevel::Low)
+    }
+
+    /// The saved level for the model the handle runs now, read from `prefs`.
+    fn saved_level(prefs: &std::path::Path, handle: &crate::sdk::AgentSessionHandle) -> Option<String> {
+        std::fs::read_to_string(thinking_preference_path(prefs, handle))
+            .ok()
+            .map(|text| text.trim().to_string())
+    }
+
+    #[test]
+    fn model_with_a_level_saves_it_as_that_models_preference_in_the_given_folder() {
+        use crate::model::ThinkingLevel::Low;
+        let (runtime, mut handle, dir, second) = switch_fixture_where(reasoning_entry);
+        let prefs = dir.path().join("prefs");
+        let mut settings = settings::SettingsController::new(
+            crate::config::Config::default(),
+            dir.path().join("settings.json"),
+            &handle,
+        );
+        let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
+        assert!(runtime.block_on(run_user_model_switch(
+            &mut handle, &prefs, &mut settings, "openai", &second, Some(Low), &agent_tx
+        )));
+        assert_eq!(handle.thinking_level(), Some(Low));
+        assert_eq!(saved_level(&prefs, &handle).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn model_without_a_level_keeps_the_saved_one_and_restores_it() {
+        use crate::model::ThinkingLevel::{High, Low};
+        let (runtime, mut handle, dir, second) = switch_fixture_where(reasoning_entry);
+        let prefs = dir.path().join("prefs");
+        let mut settings = settings::SettingsController::new(
+            crate::config::Config::default(),
+            dir.path().join("settings.json"),
+            &handle,
+        );
+        let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
+        assert!(runtime.block_on(run_user_model_switch(
+            &mut handle, &prefs, &mut settings, "openai", &second, Some(Low), &agent_tx
+        )));
+        // Another level is set on the handle but never saved; a plain switch
+        // to the same model must not overwrite the saved low, and must bring
+        // it back.
+        runtime
+            .block_on(handle.set_thinking_level(High))
+            .expect("raise the live level");
+        assert!(runtime.block_on(run_user_model_switch(
+            &mut handle, &prefs, &mut settings, "openai", &second, None, &agent_tx
+        )));
+        assert_eq!(saved_level(&prefs, &handle).as_deref(), Some("low"), "not overwritten");
+        assert_eq!(handle.thinking_level(), Some(Low), "restored");
+    }
+
+    #[test]
+    fn a_model_switch_never_writes_outside_the_folder_it_is_given() {
+        use crate::model::ThinkingLevel::Low;
+        let (runtime, mut handle, dir, second) = switch_fixture_where(reasoning_entry);
+        let mut settings = settings::SettingsController::new(
+            crate::config::Config::default(),
+            dir.path().join("settings.json"),
+            &handle,
+        );
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        // An unwritable preference folder must produce a warning, not a
+        // write into some default location.
+        assert!(runtime.block_on(run_user_model_switch(
+            &mut handle, no_prefs(), &mut settings, "openai", &second, Some(Low), &agent_tx
+        )));
+        assert!(agent_rx.try_iter().any(|message| {
+            matches!(&message, PiMsg::System(text) if text.contains("Could not save thinking preference"))
+        }));
+        assert_eq!(saved_level(no_prefs(), &handle), None);
+    }
+
+    // ---- first-start options screen and live option changes ----
+
+    struct OptionsRig {
+        sim: ProgramSimulator<PiFtuiModel>,
+        commands: mpsc::Receiver<UiCommand>,
+        _agent_tx: mpsc::Sender<PiMsg>,
+    }
+
+    fn full_offer() -> options::Offer {
+        options::plan(
+            &options::Known {
+                claude_found: true,
+                ..options::Known::default()
+            },
+            None,
+        )
+        .expect("three rows")
+    }
+
+    fn options_rig(offer: Option<options::Offer>) -> OptionsRig {
+        let (agent_tx, rx) = mpsc::channel();
+        let (submit_tx, commands) = mpsc::channel();
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_first_start(offer)
+            .with_alt_screen(true);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        OptionsRig {
+            sim,
+            commands,
+            _agent_tx: agent_tx,
+        }
+    }
+
+    /// Startup is done and an update runs.
+    fn started(rig: &mut OptionsRig) {
+        rig.sim.model_mut().displayed_session_id = Some("s1".into());
+        settle(rig);
+    }
+
+    fn settle(rig: &mut OptionsRig) {
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+    }
+
+    fn tap_key(rig: &mut OptionsRig, code: KeyCode) {
+        rig.sim.inject_event(key(code, Modifiers::empty()));
+    }
+
+    fn open_first_start(rig: &OptionsRig) -> bool {
+        rig.sim
+            .model()
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::FirstStart)
+    }
+
+    fn first_start_items(rig: &OptionsRig) -> Vec<String> {
+        rig.sim.model().picker.as_ref().expect("picker").items.clone()
+    }
+
+    #[test]
+    fn the_options_screen_opens_when_startup_is_done_and_nothing_else_is_open() {
+        let mut rig = options_rig(Some(full_offer()));
+        settle(&mut rig);
+        assert!(!open_first_start(&rig), "startup is not finished");
+        started(&mut rig);
+        assert!(open_first_start(&rig));
+        assert_eq!(
+            first_start_items(&rig),
+            [
+                "Input keys: [Normal] Helix",
+                "Suggest next message: [Off] On",
+                "Claude subscription: [Off] On",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_offer_means_no_screen_ever() {
+        let mut rig = options_rig(None);
+        started(&mut rig);
+        settle(&mut rig);
+        assert!(rig.sim.model().picker.is_none());
+        assert!(rig.commands.try_recv().is_err(), "and nothing is written");
+    }
+
+    #[test]
+    fn the_screen_waits_for_a_running_turn_a_draft_a_card_and_another_picker() {
+        let mut rig = options_rig(Some(full_offer()));
+        rig.sim.model_mut().displayed_session_id = Some("s1".into());
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert!(!open_first_start(&rig), "turn running");
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+            usage: None,
+            stop_reason: StopReason::Stop,
+            error_message: None,
+        }));
+        assert!(open_first_start(&rig), "idle again");
+
+        let mut rig = options_rig(Some(full_offer()));
+        rig.sim.model_mut().input.set_text("half a thought");
+        started(&mut rig);
+        assert!(!open_first_start(&rig), "a draft is not interrupted");
+
+        let mut rig = options_rig(Some(full_offer()));
+        rig.sim.model_mut().picker = Some(PickerOverlay::new(
+            "other",
+            vec![String::from("x")],
+            Vec::new(),
+            PickerKind::Theme,
+        ));
+        started(&mut rig);
+        assert_eq!(
+            rig.sim.model().picker.as_ref().map(|picker| picker.kind),
+            Some(PickerKind::Theme),
+            "another overlay is never replaced"
+        );
+
+        let mut rig = options_rig(Some(full_offer()));
+        rig.sim.model_mut().login_pending = Some((String::from("anthropic"), false));
+        started(&mut rig);
+        assert!(!open_first_start(&rig), "a login owns the screen");
+    }
+
+    #[test]
+    fn up_down_j_k_choose_and_left_right_space_change_the_row() {
+        let mut rig = options_rig(Some(full_offer()));
+        started(&mut rig);
+        tap_key(&mut rig, KeyCode::Right);
+        assert_eq!(first_start_items(&rig)[0], "Input keys: Normal [Helix]");
+        tap_key(&mut rig, KeyCode::Left);
+        assert_eq!(first_start_items(&rig)[0], "Input keys: [Normal] Helix");
+        tap_key(&mut rig, KeyCode::Down);
+        tap_key(&mut rig, KeyCode::Char(' '));
+        assert_eq!(first_start_items(&rig)[1], "Suggest next message: Off [On]");
+        assert_eq!(first_start_items(&rig)[0], "Input keys: [Normal] Helix", "only the chosen row");
+        tap_key(&mut rig, KeyCode::Char(' '));
+        assert_eq!(first_start_items(&rig)[1], "Suggest next message: [Off] On");
+        tap_key(&mut rig, KeyCode::Char('j'));
+        assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 2);
+        tap_key(&mut rig, KeyCode::Down);
+        assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 2, "stops at the last row");
+        tap_key(&mut rig, KeyCode::Char('k'));
+        tap_key(&mut rig, KeyCode::Up);
+        tap_key(&mut rig, KeyCode::Up);
+        assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 0, "stops at the first row");
+        // typing never turns into a filter
+        tap_key(&mut rig, KeyCode::Char('z'));
+        assert!(rig.sim.model().picker.as_ref().unwrap().query.is_empty());
+        assert_eq!(first_start_items(&rig).len(), 3);
+    }
+
+    #[test]
+    fn enter_saves_the_choices_once_and_the_screen_never_returns() {
+        let mut rig = options_rig(Some(full_offer()));
+        started(&mut rig);
+        tap_key(&mut rig, KeyCode::Right);
+        tap_key(&mut rig, KeyCode::Down);
+        tap_key(&mut rig, KeyCode::Right);
+        tap_key(&mut rig, KeyCode::Enter);
+        assert!(rig.sim.model().picker.is_none());
+        let sent: Vec<_> = rig.commands.try_iter().collect();
+        assert_eq!(
+            sent,
+            [UiCommand::SaveOptions {
+                choices: vec![
+                    (SettingsKey::InputKeys, "helix".to_string()),
+                    (SettingsKey::SuggestNext, "on".to_string()),
+                    (SettingsKey::ClaudeProvider, "off".to_string()),
+                ]
+            }]
+        );
+        settle(&mut rig);
+        settle(&mut rig);
+        assert!(rig.sim.model().picker.is_none(), "no loop");
+        assert!(rig.commands.try_recv().is_err(), "one save only");
+    }
+
+    #[test]
+    fn escape_and_ctrl_c_skip_with_defaults_and_still_record_the_offer() {
+        for skip in [
+            key(KeyCode::Escape, Modifiers::empty()),
+            key(KeyCode::Char('c'), Modifiers::CTRL),
+        ] {
+            let mut rig = options_rig(Some(full_offer()));
+            started(&mut rig);
+            tap_key(&mut rig, KeyCode::Right);
+            rig.sim.inject_event(skip);
+            assert!(rig.sim.model().picker.is_none());
+            let sent: Vec<_> = rig.commands.try_iter().collect();
+            assert_eq!(sent, [UiCommand::SaveOptions { choices: Vec::new() }]);
+            settle(&mut rig);
+            assert!(rig.sim.model().picker.is_none(), "no loop");
+            assert!(rig.commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_click_outside_leaves_the_screen_and_its_choices_alone() {
+        let mut rig = options_rig(Some(full_offer()));
+        started(&mut rig);
+        tap_key(&mut rig, KeyCode::Right);
+        for (x, y) in [(0, 0), (3, 5), (39, 11), (200, 200)] {
+            rig.sim
+                .inject_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            rig.sim
+                .inject_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        }
+        rig.sim.inject_event(mouse(MouseEventKind::ScrollUp, 5, 5));
+        assert!(open_first_start(&rig));
+        assert_eq!(first_start_items(&rig)[0], "Input keys: Normal [Helix]");
+        tap_key(&mut rig, KeyCode::Enter);
+        assert!(matches!(
+            rig.commands.try_recv(),
+            Ok(UiCommand::SaveOptions { .. })
+        ));
+    }
+
+    #[test]
+    fn the_screen_fits_40_by_12_with_one_title_and_one_line_of_help() {
+        let mut rig = options_rig(Some(full_offer()));
+        started(&mut rig);
+        let (frame, _) = frame_with_cursor(rig.sim.model(), 40, 12);
+        for line in frame.lines() {
+            assert!(display_width(line.trim_end()) <= 40, "{line:?}");
+        }
+        for needle in [
+            FIRST_START_TITLE,
+            "Input keys: [Normal] Helix",
+            "Suggest next message: [Off] On",
+            "Claude subscription: [Off] On",
+            FIRST_START_HINT,
+            "▸",
+        ] {
+            assert!(frame.contains(needle), "{needle} missing in\n{frame}");
+        }
+        assert!(display_width(FIRST_START_TITLE) <= 40 && display_width(FIRST_START_HINT) <= 40);
+    }
+
+    #[test]
+    fn the_selected_row_and_the_choice_show_without_color_in_light_and_dark() {
+        for theme in ["light", "dark"] {
+            let mut rig = options_rig(Some(full_offer()));
+            let palette = FtuiPalette::from_theme(
+                &crate::theme::Theme::resolve_spec(theme, std::path::Path::new(".")).expect("theme"),
+            );
+            rig.sim.model_mut().palette = palette;
+            started(&mut rig);
+            tap_key(&mut rig, KeyCode::Down);
+            let (frame, _) = frame_with_cursor(rig.sim.model(), 40, 12);
+            let selected = frame.lines().find(|line| line.contains('▸')).expect("selected row");
+            assert!(selected.contains("Suggest next message"), "{theme}: {selected}");
+            assert!(frame.contains("[Off]"), "{theme}");
+        }
+    }
+
+    #[test]
+    fn the_screen_renders_beside_the_browser_mirror() {
+        let (mut model, _bridge, _commands) = web_test_model();
+        model.web_remote.as_mut().unwrap().panel_open = false;
+        model.first_start = Some(full_offer());
+        model.displayed_session_id = Some("s1".into());
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+        let (frame, _) = frame_with_cursor(sim.model(), 40, 12);
+        assert!(sim.model().picker.is_some());
+        assert!(frame.contains(FIRST_START_TITLE), "{frame}");
+    }
+
+    #[test]
+    fn a_failed_save_warns_keeps_the_choices_and_does_not_ask_again() {
+        let mut rig = options_rig(Some(full_offer()));
+        started(&mut rig);
+        tap_key(&mut rig, KeyCode::Enter);
+        let snapshot = SettingsSnapshot {
+            suggest_next: true,
+            ..settings_snapshot_fixture()
+        };
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::OptionsSaved {
+            snapshot,
+            warning: Some(String::from("Options could not be saved: disk full.")),
+        }));
+        let model = rig.sim.model();
+        assert!(model.suggest.enabled, "the choice works in this session");
+        assert!(model.transcript.iter().any(|entry| {
+            entry.role == EntryRole::Error && entry.text.contains("could not be saved")
+        }));
+        settle(&mut rig);
+        assert!(rig.sim.model().picker.is_none());
+    }
+
+    fn typed_and_saved(rig: &mut OptionsRig, helix: bool) {
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::OptionsSaved {
+            snapshot: SettingsSnapshot {
+                helix_keys: helix,
+                ..settings_snapshot_fixture()
+            },
+            warning: None,
+        }));
+    }
+
+    #[test]
+    fn the_settings_picker_path_applies_helix_and_suggestions_at_once() {
+        let mut rig = options_rig(None);
+        started(&mut rig);
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot: SettingsSnapshot {
+                helix_keys: true,
+                suggest_next: true,
+                ..settings_snapshot_fixture()
+            },
+            changed: Some(SettingsKey::InputKeys),
+        }));
+        assert!(rig.sim.model().helix.is_some());
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot: SettingsSnapshot {
+                helix_keys: true,
+                suggest_next: true,
+                ..settings_snapshot_fixture()
+            },
+            changed: Some(SettingsKey::SuggestNext),
+        }));
+        assert!(rig.sim.model().suggest.enabled);
+        rig.sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot: settings_snapshot_fixture(),
+            changed: Some(SettingsKey::InputKeys),
+        }));
+        assert!(rig.sim.model().helix.is_none());
+    }
+
+    #[test]
+    fn turning_helix_on_starts_in_insert_mode_and_keeps_the_draft() {
+        let mut rig = options_rig(None);
+        started(&mut rig);
+        type_str(&mut rig.sim, "keep me");
+        typed_and_saved(&mut rig, true);
+        let model = rig.sim.model();
+        assert_eq!(model.helix.as_ref().map(helix::Helix::mode), Some(helix::Mode::Insert));
+        assert_eq!(model.editor_mode_label(), Some("INS"));
+        assert_eq!(model.input.text(), "keep me");
+        // modal keys now work
+        tap_key(&mut rig, KeyCode::Escape);
+        assert_eq!(rig.sim.model().editor_mode_label(), Some("NOR"));
+    }
+
+    #[test]
+    fn turning_helix_off_returns_normal_keys_the_bar_cursor_and_no_label() {
+        let mut rig = options_rig(None);
+        rig.sim.model_mut().helix = Some(helix::Helix::new(helix::Mode::Insert));
+        started(&mut rig);
+        type_str(&mut rig.sim, "draft");
+        tap_key(&mut rig, KeyCode::Escape);
+        assert_eq!(rig.sim.model().editor_mode_label(), Some("NOR"));
+        rig.sim.model_mut().write_cursor_shape(CursorShape::Block);
+        typed_and_saved(&mut rig, false);
+        let model = rig.sim.model();
+        assert!(model.helix.is_none());
+        assert_eq!(model.editor_mode_label(), None);
+        assert_eq!(model.cursor_shape, CursorShape::Bar);
+        assert_eq!(model.shape_writes.last().copied(), Some(CursorShape::Bar.escape()));
+        assert_eq!(model.input.text(), "draft");
+        type_str(&mut rig.sim, "wd");
+        assert_eq!(rig.sim.model().input.text(), "draftwd", "letters type again");
+        let (frame, _) = frame_with_cursor(rig.sim.model(), 80, 10);
+        assert!(!frame.contains("NOR") && !frame.contains("INS"), "{frame}");
+    }
+
+    #[test]
+    fn suggestions_off_cancels_the_request_and_removes_the_text_and_on_waits_for_the_next_answer() {
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        assert!(rig.control.is_current(epoch));
+        let snapshot = |on| SettingsSnapshot {
+            suggest_next: on,
+            ..settings_snapshot_fixture()
+        };
+        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(false), warning: None });
+        assert!(!rig.control.is_current(epoch), "the running request is cancelled");
+        assert!(rig.sim.model().suggest.active.is_none());
+
+        // a shown text goes away too
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "run the tests");
+        assert_eq!(shown(&rig).as_deref(), Some("run the tests"));
+        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(false), warning: None });
+        assert_eq!(shown(&rig), None);
+        let (row, _, _) = prompt_row(&rig, 60);
+        assert!(!row.contains("run the tests"), "{row}");
+        finish_answer(&mut rig);
+        assert!(sent(&rig).is_empty(), "off asks for nothing");
+
+        // on: nothing starts by itself, the next answer asks
+        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(true), warning: None });
+        assert!(sent(&rig).is_empty(), "turning on asks for nothing yet");
+        finish_answer(&mut rig);
+        assert!(
+            sent(&rig).iter().any(|command| matches!(command, UiCommand::Suggest { .. })),
+            "the next answer asks"
+        );
+    }
+
+    #[test]
+    fn the_settings_list_offers_the_three_options_with_their_values() {
+        let (_tx, mut model) = new_model();
+        model.settings_snapshot = Some(settings_snapshot_fixture());
+        model.open_settings_picker();
+        let items = model.picker.as_ref().expect("picker").items.clone();
+        for line in [
+            "Input keys: normal",
+            "Suggest next message: off",
+            "Claude subscription: off",
+        ] {
+            assert!(items.iter().any(|item| item == line), "{line} in {items:?}");
+        }
+    }
+
+    // ---- bundled Claude Code provider switch ----
+
+    #[test]
+    fn switching_claude_on_writes_a_private_copy_lists_it_and_asks_for_a_reload() {
+        let (runtime, handle, dir, _second) = switch_fixture();
+        let global = dir.path().join("global");
+        let mut template = crate::sdk::SessionOptions::default();
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        let reload = runtime.block_on(apply_claude_switch(
+            true, &global, None, &mut template, &handle, &agent_tx,
+        ));
+        assert!(reload, "an empty conversation reloads at once");
+        assert_eq!(template.extension_paths.len(), 1);
+        assert!(template.extension_paths[0].starts_with(&global));
+        assert!(template.extension_paths[0].is_file());
+        assert!(!global.join("extensions").exists(), "the user's folder is untouched");
+        assert!(agent_rx.try_iter().any(|m| matches!(&m, PiMsg::System(t) if t.contains("Reloading"))));
+
+        // off removes it from the list and deletes nothing
+        let copy = template.extension_paths[0].clone();
+        let reload = runtime.block_on(apply_claude_switch(
+            false, &global, None, &mut template, &handle, &agent_tx,
+        ));
+        assert!(!reload);
+        assert!(template.extension_paths.is_empty());
+        assert!(copy.is_file());
+    }
+
+    #[test]
+    fn switching_claude_on_with_something_missing_names_it_and_does_not_reload() {
+        let (runtime, handle, dir, _second) = switch_fixture();
+        let mut template = crate::sdk::SessionOptions::default();
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        let reload = runtime.block_on(apply_claude_switch(
+            true,
+            &dir.path().join("global"),
+            Some(String::from("`node` is not on PATH. Install Node.js.")),
+            &mut template,
+            &handle,
+            &agent_tx,
+        ));
+        assert!(!reload);
+        assert!(agent_rx.try_iter().any(|m| {
+            matches!(&m, PiMsg::System(t) if t.contains("Install Node.js.") && t.contains("cannot start yet"))
+        }));
+    }
+
+    #[test]
+    fn the_users_own_claude_extension_wins_and_nothing_is_written() {
+        let (runtime, handle, dir, _second) = switch_fixture();
+        let global = dir.path().join("global");
+        let mine = dir.path().join("claude-code.ts");
+        std::fs::write(&mine, "const p = \"claude-code\"; pi.registerProvider(p, {});").expect("mine");
+        let mut template = crate::sdk::SessionOptions {
+            extension_paths: vec![mine.clone()],
+            ..Default::default()
+        };
+        let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
+        let reload = runtime.block_on(apply_claude_switch(
+            true, &global, None, &mut template, &handle, &agent_tx,
+        ));
+        assert!(!reload);
+        assert_eq!(template.extension_paths, vec![mine]);
+        assert!(!global.exists());
+        assert!(agent_rx.try_iter().any(|m| matches!(&m, PiMsg::System(t) if t.contains("your own"))));
     }
 
     // ---- next-message suggestion ----

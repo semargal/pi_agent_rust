@@ -2309,6 +2309,25 @@ async fn run(
         ResourceDiagnosticCursor::default(),
     );
 
+    // The bundled Claude Code provider joins the one extension list here, so
+    // every later reader (selection retry, prewarm, every surface) sees it.
+    // The user's own list is judged first for the first-start screen.
+    let user_provides_claude = pi::claude_code::user_extension_provides(resources.extensions());
+    {
+        let (paths, warning) = pi::claude_code::with_bundle_for_run(
+            resources.extensions().to_vec(),
+            config.claude_code_provider_enabled(),
+            cli.no_extensions,
+            &Config::global_dir(),
+        );
+        for path in paths {
+            resources.add_extension(path);
+        }
+        if let Some(warning) = warning {
+            eprintln!("Warning: {warning}");
+        }
+    }
+
     // Fail early when extension flags were extracted from the CLI but no extensions
     // are available.  Without this check the binary proceeds to model selection which
     // may fail for an unrelated reason (e.g. "No models available") and mask the real
@@ -2976,6 +2995,21 @@ async fn run(
             options.session_dir.as_deref(),
             &Config::global_dir(),
         );
+        // Optional features are offered once, on a fresh interactive start.
+        let first_start = pi::interactive_ftui::options::plan_for_run(
+            &pi::interactive_ftui::options::Known {
+                input_keys_set: config.editor_mode.is_some(),
+                suggestions_set: config.prompt_suggestions.is_some(),
+                claude_set: config.claude_code_provider.is_some()
+                    || user_provides_claude,
+                claude_found: pi::claude_code::detect_from_env().found(),
+            },
+            config.options_offered,
+            &pi::interactive_ftui::options::Run {
+                ephemeral: cli.no_session,
+                has_initial_prompt: initial.is_some() || !messages.is_empty(),
+            },
+        );
         return pi::interactive_ftui::run(
             options,
             &theme,
@@ -2983,6 +3017,7 @@ async fn run(
             ftui_models,
             ftui_sessions,
             pi::interactive_ftui::FtuiSettings {
+                first_start,
                 web_remote: cli.web_companion.take(),
                 web_remote_mode: cli.web_remote_mode,
                 markdown_spacing: config.markdown_spacing(),

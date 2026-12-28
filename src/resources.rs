@@ -636,6 +636,14 @@ impl ResourceLoader {
         &self.extensions
     }
 
+    /// Add one extension entry (once) after loading, so every later reader
+    /// sees the same list.
+    pub fn add_extension(&mut self, path: PathBuf) {
+        if !self.extensions.contains(&path) {
+            self.extensions.push(path);
+        }
+    }
+
     pub fn skills(&self) -> &[Skill] {
         &self.skills
     }

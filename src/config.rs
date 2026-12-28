@@ -67,9 +67,17 @@ pub struct Config {
     #[serde(alias = "editorMode")]
     pub editor_mode: Option<String>,
     /// Dim next-message suggestion in the empty input line, after an answer.
-    /// On unless set to `false`; Tab accepts it. See `prompt_suggestions_enabled`.
+    /// Off unless set to `true`; it costs one extra small request per answer.
+    /// Tab accepts it. See `prompt_suggestions_enabled`.
     #[serde(alias = "promptSuggestions")]
     pub prompt_suggestions: Option<bool>,
+    /// Load the bundled Claude Code (subscription) provider. Off by default.
+    #[serde(alias = "claudeCodeProvider")]
+    pub claude_code_provider: Option<bool>,
+    /// Version of the first-start options screen the user has seen. Absent
+    /// means never shown. See `interactive_ftui::options`.
+    #[serde(alias = "optionsOffered")]
+    pub options_offered: Option<u32>,
 
     // Model Configuration
     #[serde(alias = "defaultProvider")]
@@ -1172,6 +1180,8 @@ impl Config {
             disable_mouse_capture: other.disable_mouse_capture.or(base.disable_mouse_capture),
             editor_mode: other.editor_mode.or(base.editor_mode),
             prompt_suggestions: other.prompt_suggestions.or(base.prompt_suggestions),
+            claude_code_provider: other.claude_code_provider.or(base.claude_code_provider),
+            options_offered: other.options_offered.or(base.options_offered),
 
             // Model Configuration
             default_provider: other.default_provider.or(base.default_provider),
@@ -1710,10 +1720,16 @@ impl Config {
             .unwrap_or(2)
     }
 
-    /// Whether the next-message suggestion is on. Absent means on.
+    /// Whether the next-message suggestion is on. Absent means off.
     #[must_use]
     pub fn prompt_suggestions_enabled(&self) -> bool {
-        self.prompt_suggestions.unwrap_or(true)
+        self.prompt_suggestions.unwrap_or(false)
+    }
+
+    /// Whether the bundled Claude Code provider is on. Absent means off.
+    #[must_use]
+    pub fn claude_code_provider_enabled(&self) -> bool {
+        self.claude_code_provider.unwrap_or(false)
     }
 
     /// Resolved transcript markdown spacing policy (issue #202).
@@ -3146,20 +3162,39 @@ fn sync_settings_parent_dir(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn prompt_suggestions_default_on_reads_both_spellings_and_merges() {
+    fn prompt_suggestions_default_off_reads_both_spellings_and_merges() {
         let camel: Config = serde_json::from_str(r#"{"promptSuggestions":false}"#).expect("camel");
         let snake: Config = serde_json::from_str(r#"{"prompt_suggestions":true}"#).expect("snake");
-        assert!(Config::default().prompt_suggestions_enabled(), "default is on");
+        assert!(!Config::default().prompt_suggestions_enabled(), "default is off");
         assert!(!camel.prompt_suggestions_enabled());
         assert!(snake.prompt_suggestions_enabled());
         // the later (project) value wins; an absent one keeps the inherited value
-        assert!(Config::merge(camel.clone(), snake).prompt_suggestions_enabled());
+        assert!(Config::merge(camel.clone(), snake.clone()).prompt_suggestions_enabled());
         assert!(!Config::merge(camel, Config::default()).prompt_suggestions_enabled());
+        assert!(Config::merge(snake, Config::default()).prompt_suggestions_enabled());
         let off_then_unset = Config::merge(
             serde_json::from_str(r#"{"prompt_suggestions":false}"#).expect("off"),
             Config::default(),
         );
         assert_eq!(off_then_unset.prompt_suggestions, Some(false));
+    }
+
+    #[test]
+    fn claude_provider_and_options_offered_read_both_spellings_merge_and_default_off() {
+        let camel: Config =
+            serde_json::from_str(r#"{"claudeCodeProvider":true,"optionsOffered":1}"#).expect("camel");
+        let snake: Config =
+            serde_json::from_str(r#"{"claude_code_provider":false,"options_offered":2}"#).expect("snake");
+        assert!(!Config::default().claude_code_provider_enabled(), "default is off");
+        assert_eq!(Config::default().options_offered, None);
+        assert!(camel.claude_code_provider_enabled());
+        assert_eq!(camel.options_offered, Some(1));
+        let merged = Config::merge(camel.clone(), snake);
+        assert!(!merged.claude_code_provider_enabled(), "later layer wins");
+        assert_eq!(merged.options_offered, Some(2));
+        let kept = Config::merge(camel, Config::default());
+        assert!(kept.claude_code_provider_enabled());
+        assert_eq!(kept.options_offered, Some(1));
     }
 
     #[test]

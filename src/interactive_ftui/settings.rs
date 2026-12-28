@@ -48,10 +48,16 @@ pub enum SettingsKey {
     MarkdownSpacing,
     DoubleEscape,
     AutocompleteRows,
+    /// `editor_mode`: normal or Helix keys.
+    InputKeys,
+    /// `prompt_suggestions`.
+    SuggestNext,
+    /// `claude_code_provider`.
+    ClaudeProvider,
 }
 
 impl SettingsKey {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::AutoRetry,
         Self::ModelFallback,
         Self::FallbackOn,
@@ -67,6 +73,9 @@ impl SettingsKey {
         Self::MarkdownSpacing,
         Self::DoubleEscape,
         Self::AutocompleteRows,
+        Self::InputKeys,
+        Self::SuggestNext,
+        Self::ClaudeProvider,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -86,7 +95,19 @@ impl SettingsKey {
             Self::MarkdownSpacing => "spacing",
             Self::DoubleEscape => "double-escape",
             Self::AutocompleteRows => "completion-rows",
+            Self::InputKeys => "input-keys",
+            Self::SuggestNext => "suggest-next",
+            Self::ClaudeProvider => "claude-provider",
         }
+    }
+
+    /// Personal preferences go to the user's own file, never a project file,
+    /// as the default model does.
+    const fn is_personal(self) -> bool {
+        matches!(
+            self,
+            Self::InputKeys | Self::SuggestNext | Self::ClaudeProvider
+        )
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -110,6 +131,9 @@ impl SettingsKey {
             Self::MarkdownSpacing => "Transcript spacing",
             Self::DoubleEscape => "Double Escape action",
             Self::AutocompleteRows => "Completion menu rows",
+            Self::InputKeys => "Input keys",
+            Self::SuggestNext => "Suggest next message",
+            Self::ClaudeProvider => "Claude subscription",
         }
     }
 
@@ -123,7 +147,10 @@ impl SettingsKey {
             | Self::EnableGithub
             | Self::EnableSecurityScan
             | Self::EnableSubagent
-            | Self::HideThinking => &[("on", "On"), ("off", "Off")],
+            | Self::HideThinking
+            | Self::SuggestNext
+            | Self::ClaudeProvider => &[("on", "On"), ("off", "Off")],
+            Self::InputKeys => &[("normal", "Normal"), ("helix", "Helix")],
             Self::FallbackOn => &[
                 ("any", "Any recoverable provider failure"),
                 ("usage-limit", "Account usage limits only"),
@@ -209,6 +236,16 @@ impl SettingsKey {
                 })?,
                 "autocompleteMaxVisible": null,
             }),
+            Self::InputKeys => serde_json::json!({
+                "editor_mode": if value == "helix" { "helix" } else { "default" },
+                "editorMode": null,
+            }),
+            Self::SuggestNext => serde_json::json!({
+                "prompt_suggestions": enabled, "promptSuggestions": null,
+            }),
+            Self::ClaudeProvider => serde_json::json!({
+                "claude_code_provider": enabled, "claudeCodeProvider": null,
+            }),
         })
     }
 
@@ -252,6 +289,12 @@ impl SettingsKey {
             }
             Self::DoubleEscape => config.double_escape_action = Some(value.to_string()),
             Self::AutocompleteRows => config.autocomplete_max_visible = value.parse().ok(),
+            Self::InputKeys => {
+                config.editor_mode =
+                    Some(if value == "helix" { "helix" } else { "default" }.to_string());
+            }
+            Self::SuggestNext => config.prompt_suggestions = Some(enabled),
+            Self::ClaudeProvider => config.claude_code_provider = Some(enabled),
         }
     }
 }
@@ -277,6 +320,10 @@ pub struct SettingsSnapshot {
     pub markdown_spacing: MarkdownSpacing,
     pub double_escape: DoubleEscapeAction,
     pub autocomplete_rows: usize,
+    /// `editor_mode` is `helix`.
+    pub helix_keys: bool,
+    pub suggest_next: bool,
+    pub claude_provider: bool,
 }
 
 impl SettingsSnapshot {
@@ -305,6 +352,15 @@ impl SettingsSnapshot {
                 DoubleEscapeAction::None => "none",
             },
             SettingsKey::AutocompleteRows => return self.autocomplete_rows.to_string(),
+            SettingsKey::InputKeys => {
+                if self.helix_keys {
+                    "helix"
+                } else {
+                    "normal"
+                }
+            }
+            SettingsKey::SuggestNext => on_off(self.suggest_next),
+            SettingsKey::ClaudeProvider => on_off(self.claude_provider),
         }
         .to_string()
     }
@@ -433,6 +489,10 @@ impl SettingsController {
             autocomplete_rows: usize::try_from(self.config.autocomplete_max_visible.unwrap_or(8))
                 .unwrap_or(8)
                 .clamp(1, 20),
+            helix_keys: super::helix::parse_setting(self.config.editor_mode.as_deref())
+                == Ok(true),
+            suggest_next: self.config.prompt_suggestions_enabled(),
+            claude_provider: self.config.claude_code_provider_enabled(),
         }
     }
 
@@ -446,7 +506,89 @@ impl SettingsController {
         // The existing writer serializes concurrent edits, deep-merges only
         // this field, and syncs an atomic replacement. No live setting is
         // changed if persistence fails.
-        Config::patch_settings_to_path(&self.path, patch)?;
+        let target = if key.is_personal() {
+            &self.model_path
+        } else {
+            &self.path
+        };
+        Config::patch_settings_to_path(target, patch)?;
+        Ok(self.apply_live(handle, key, value))
+    }
+
+    /// The first-start choices as one locked write to the user's file: only
+    /// the shown keys, plus the mark that the screen was offered. `Esc`
+    /// passes no choices and records only the mark.
+    fn first_start_patch(choices: &[(SettingsKey, &str)]) -> Result<serde_json::Value> {
+        let mut merged = serde_json::Map::new();
+        for (key, value) in choices {
+            if let serde_json::Value::Object(map) = key.patch(value)? {
+                merged.extend(map);
+            }
+        }
+        merged.insert(
+            "options_offered".to_string(),
+            serde_json::json!(super::options::OFFER_VERSION),
+        );
+        merged.insert("optionsOffered".to_string(), serde_json::Value::Null);
+        Ok(serde_json::Value::Object(merged))
+    }
+
+    /// Save the first-start screen and apply the choices to the running
+    /// session. A failed save still applies them for this session and returns
+    /// the error so the caller can warn; it is never retried.
+    pub(super) fn save_first_start(
+        &mut self,
+        handle: &mut AgentSessionHandle,
+        choices: &[(SettingsKey, &str)],
+    ) -> (SettingsSnapshot, Option<Error>) {
+        let saved = Self::first_start_patch(choices)
+            .and_then(|patch| Config::patch_settings_to_path(&self.model_path, patch));
+        for (key, value) in choices {
+            self.apply_live(handle, *key, value);
+        }
+        self.config.options_offered = Some(super::options::OFFER_VERSION);
+        (self.snapshot(handle), saved.err())
+    }
+
+    /// After the bundled Claude provider went off: a saved default model of
+    /// that provider could not be resolved at the next start. Clear only the
+    /// default provider and model keys (both spellings) in the user's file
+    /// and return whether anything was cleared. Another provider's default is
+    /// kept, and so is a Claude default the user's own extension still
+    /// provides.
+    pub(super) fn clear_claude_default(&mut self, own_extension: bool) -> Result<bool> {
+        let Some(saved) = std::fs::read_to_string(&self.model_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return Ok(false);
+        };
+        let text = |key: &str| saved.get(key).and_then(serde_json::Value::as_str);
+        let provider = text("defaultProvider").or_else(|| text("default_provider"));
+        let model = text("defaultModel").or_else(|| text("default_model"));
+        let claude = provider == Some(crate::claude_code::PROVIDER_ID)
+            || model.is_some_and(|model| model.starts_with("claude-code/"));
+        if !claude || own_extension {
+            return Ok(false);
+        }
+        Config::patch_settings_to_path(
+            &self.model_path,
+            serde_json::json!({
+                "default_provider": null, "defaultProvider": null,
+                "default_model": null, "defaultModel": null,
+            }),
+        )?;
+        self.config.default_provider = None;
+        self.config.default_model = None;
+        Ok(true)
+    }
+
+    fn apply_live(
+        &mut self,
+        handle: &mut AgentSessionHandle,
+        key: SettingsKey,
+        value: &str,
+    ) -> SettingsSnapshot {
         match key {
             SettingsKey::AutoRetry => {
                 if let Some(policy) = handle.retry_policy() {
@@ -492,7 +634,7 @@ impl SettingsController {
             _ => {}
         }
         key.update_config(&mut self.config, value);
-        Ok(self.snapshot(handle))
+        self.snapshot(handle)
     }
 
     /// Save a `/theme` choice (a name or theme spec the UI already applied)
@@ -908,6 +1050,144 @@ mod tests {
         assert_eq!(loaded.double_escape_action.as_deref(), Some("fork"));
         assert_eq!(loaded.autocomplete_max_visible, Some(15));
         assert!(!temp.path().join(".pi/settings.json").exists());
+    }
+
+    #[test]
+    fn input_keys_suggestions_and_claude_save_to_the_users_file_and_drop_aliases() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = temp.path().join("project.json");
+        let user = temp.path().join("user.json");
+        std::fs::write(
+            &user,
+            r#"{"editorMode":"helix","promptSuggestions":true,"claudeCodeProvider":false,"pluginOptions":{"keep":1}}"#,
+        )
+        .expect("seed");
+        let mut handle = handle();
+        let mut settings = SettingsController::new(Config::default(), project.clone(), &handle)
+            .with_model_path(user.clone());
+        assert_eq!(settings.snapshot(&handle).value(SettingsKey::InputKeys), "normal");
+        assert_eq!(settings.snapshot(&handle).value(SettingsKey::SuggestNext), "off");
+        assert_eq!(settings.snapshot(&handle).value(SettingsKey::ClaudeProvider), "off");
+        for (key, value) in [
+            (SettingsKey::InputKeys, "normal"),
+            (SettingsKey::SuggestNext, "off"),
+            (SettingsKey::ClaudeProvider, "on"),
+        ] {
+            let snapshot = settings.apply(&mut handle, key, value).expect("save");
+            assert_eq!(snapshot.value(key), value);
+        }
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&user).expect("saved")).expect("JSON");
+        let loaded: Config = serde_json::from_value(raw.clone()).expect("no duplicate aliases");
+        assert_eq!(loaded.editor_mode.as_deref(), Some("default"));
+        assert!(!loaded.prompt_suggestions_enabled());
+        assert!(loaded.claude_code_provider_enabled());
+        assert_eq!(raw["pluginOptions"]["keep"], 1);
+        assert!(!project.exists(), "personal choices never go to the project file");
+        let snapshot = settings
+            .apply(&mut handle, SettingsKey::InputKeys, "helix")
+            .expect("helix");
+        assert!(snapshot.helix_keys);
+        assert!(settings.apply(&mut handle, SettingsKey::InputKeys, "vim").is_err());
+    }
+
+    #[test]
+    fn the_first_start_save_writes_only_the_shown_keys_and_the_offered_mark() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user = temp.path().join("user.json");
+        std::fs::write(&user, r#"{"theme":"light","optionsOffered":0,"hideThinkingBlock":true}"#)
+            .expect("seed");
+        let mut handle = handle();
+        let mut settings =
+            SettingsController::new(Config::default(), user.clone(), &handle);
+        let (snapshot, error) = settings.save_first_start(
+            &mut handle,
+            &[(SettingsKey::InputKeys, "helix"), (SettingsKey::SuggestNext, "off")],
+        );
+        assert!(error.is_none());
+        assert!(snapshot.helix_keys && !snapshot.suggest_next);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&user).expect("saved")).expect("JSON");
+        let loaded: Config = serde_json::from_value(raw.clone()).expect("no duplicate aliases");
+        assert_eq!(loaded.options_offered, Some(super::super::options::OFFER_VERSION));
+        assert_eq!(loaded.editor_mode.as_deref(), Some("helix"));
+        assert_eq!(loaded.prompt_suggestions, Some(false));
+        assert!(raw.get("claude_code_provider").is_none(), "unshown keys stay unwritten");
+        assert_eq!(raw["theme"], "light");
+        assert_eq!(raw["hideThinkingBlock"], true);
+        assert!(raw.get("optionsOffered").is_none());
+    }
+
+    fn user_file_after_clear(seed: serde_json::Value, own_extension: bool) -> (bool, serde_json::Value) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user = temp.path().join("user.json");
+        std::fs::write(&user, seed.to_string()).expect("seed");
+        let handle = handle();
+        let mut settings = SettingsController::new(Config::default(), user.clone(), &handle);
+        let cleared = settings.clear_claude_default(own_extension).expect("clear");
+        let raw = serde_json::from_str(&std::fs::read_to_string(&user).expect("file")).expect("JSON");
+        (cleared, raw)
+    }
+
+    #[test]
+    fn turning_claude_off_clears_a_claude_default_in_both_spellings_and_the_prefix_form() {
+        for seed in [
+            serde_json::json!({"defaultProvider":"claude-code","defaultModel":"claude-opus-5-5","theme":"x"}),
+            serde_json::json!({"default_provider":"claude-code","default_model":"claude-opus-5-5","theme":"x"}),
+            serde_json::json!({"defaultModel":"claude-code/claude-opus-5-5","theme":"x"}),
+            serde_json::json!({"default_model":"claude-code/claude-opus-5-5","theme":"x"}),
+        ] {
+            let (cleared, raw) = user_file_after_clear(seed.clone(), false);
+            assert!(cleared, "{seed}");
+            assert_eq!(raw, serde_json::json!({"theme":"x"}), "only the default keys go: {seed}");
+        }
+    }
+
+    #[test]
+    fn turning_claude_off_keeps_another_providers_default_and_an_own_extensions_default() {
+        let other = serde_json::json!({"defaultProvider":"openai","defaultModel":"gpt-x","theme":"x"});
+        let (cleared, raw) = user_file_after_clear(other.clone(), false);
+        assert!(!cleared);
+        assert_eq!(raw, other);
+        let claude = serde_json::json!({"defaultProvider":"claude-code","defaultModel":"claude-opus-5-5"});
+        let (cleared, raw) = user_file_after_clear(claude.clone(), true);
+        assert!(!cleared, "the user's own extension still provides it");
+        assert_eq!(raw, claude);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let handle = handle();
+        let mut settings =
+            SettingsController::new(Config::default(), temp.path().join("none.json"), &handle);
+        assert!(!settings.clear_claude_default(false).expect("no file"));
+        assert!(!temp.path().join("none.json").exists(), "no file, nothing written");
+    }
+
+    #[test]
+    fn skipping_records_only_the_offered_mark() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user = temp.path().join("user.json");
+        let mut handle = handle();
+        let mut settings =
+            SettingsController::new(Config::default(), user.clone(), &handle);
+        let (snapshot, error) = settings.save_first_start(&mut handle, &[]);
+        assert!(error.is_none());
+        assert!(!snapshot.helix_keys && !snapshot.suggest_next && !snapshot.claude_provider);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&user).expect("saved")).expect("JSON");
+        assert_eq!(raw, serde_json::json!({"options_offered": 1}));
+    }
+
+    #[test]
+    fn a_failed_first_start_save_keeps_the_choices_for_this_session_and_reports() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let blocked = temp.path().join("blocked.json");
+        std::fs::create_dir(&blocked).expect("blocking directory");
+        let mut handle = handle();
+        let mut settings = SettingsController::new(Config::default(), blocked, &handle);
+        let (snapshot, error) =
+            settings.save_first_start(&mut handle, &[(SettingsKey::SuggestNext, "on")]);
+        assert!(error.is_some(), "the failure is reported");
+        assert!(snapshot.suggest_next, "the choice works in this session");
+        assert_eq!(settings.config().options_offered, Some(1), "no second offer this run");
     }
 
     #[test]

@@ -1296,8 +1296,9 @@ impl PiApp {
             return None;
         }
         match msg {
-            // Suggestions exist only on the FTUI stack.
+            // Suggestions and the options screen exist only on the FTUI stack.
             PiMsg::PromptSuggestion { .. }
+            | PiMsg::OptionsSaved { .. }
             | PiMsg::ExtensionUiRequestTracked { .. }
             | PiMsg::ExtensionUiRequestRetired { .. }
             | PiMsg::HandoffFinished { .. }

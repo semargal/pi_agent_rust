@@ -728,15 +728,18 @@ fn explicit_same_model_or_thinking_selection_retires_automatic_restore() {
         let mut controller = role_controller();
         run(controller.execute(&mut handle, "enter")).unwrap();
         let (send, _receive) = std::sync::mpsc::channel();
+        let prefs = tempfile::tempdir().expect("prefs dir");
         let selected = if thinking {
             run(crate::interactive_ftui::run_set_thinking_command(
                 &mut handle,
+                prefs.path(),
                 Some(ThinkingLevel::Low),
                 &send,
             ))
         } else {
             run(crate::interactive_ftui::run_set_model_command(
                 &mut handle,
+                prefs.path(),
                 "anthropic",
                 "plan-role-fixture",
                 None,
@@ -762,8 +765,10 @@ fn failed_manual_selection_and_thinking_query_do_not_retire_restore() {
     let mut controller = role_controller();
     run(controller.execute(&mut handle, "enter")).unwrap();
     let (send, _receive) = std::sync::mpsc::channel();
+    let prefs = tempfile::tempdir().expect("prefs dir");
     assert!(!run(crate::interactive_ftui::run_set_model_command(
         &mut handle,
+        prefs.path(),
         "anthropic",
         "missing-model",
         Some(ThinkingLevel::High),
@@ -772,6 +777,7 @@ fn failed_manual_selection_and_thinking_query_do_not_retire_restore() {
     assert_eq!(handle.thinking_level(), Some(ThinkingLevel::Low));
     assert!(!run(crate::interactive_ftui::run_set_thinking_command(
         &mut handle,
+        prefs.path(),
         None,
         &send
     )));
@@ -1284,8 +1290,10 @@ fn saving_a_failed_entry_checkpoint_completes_the_planning_model_selection() {
         handle.session_store().try_lock().unwrap().path = Some(path);
         if explicit_selection {
             let (send, _receive) = std::sync::mpsc::channel();
+            let prefs = tempfile::tempdir().expect("prefs dir");
             assert!(run(crate::interactive_ftui::run_set_thinking_command(
                 &mut handle,
+                prefs.path(),
                 Some(ThinkingLevel::High),
                 &send,
             )));

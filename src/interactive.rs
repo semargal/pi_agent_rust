@@ -2427,6 +2427,13 @@ pub enum PiMsg {
         snapshot: crate::interactive_ftui::SettingsSnapshot,
         changed: Option<crate::interactive_ftui::SettingsKey>,
     },
+    /// The options screen was saved or skipped: the effective settings, and
+    /// a warning when they could not be written (they still apply now).
+    #[cfg(feature = "ftui")]
+    OptionsSaved {
+        snapshot: crate::interactive_ftui::SettingsSnapshot,
+        warning: Option<String>,
+    },
     /// The user messages on the current path, oldest first, as
     /// `(summary, entry id)`, for the FTUI's `/branch` and double-Esc picker.
     /// `fork` means the pick forks a new session instead of rewinding in
