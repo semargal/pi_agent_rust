@@ -863,6 +863,8 @@ pub struct FtuiPalette {
     muted: ftui::PackedRgba,
     error: ftui::PackedRgba,
     warning: ftui::PackedRgba,
+    /// The model name in the status row.
+    model: ftui::PackedRgba,
 }
 
 impl Default for FtuiPalette {
@@ -872,6 +874,7 @@ impl Default for FtuiPalette {
             muted: ftui::PackedRgba::rgb(130, 137, 151),
             error: ftui::PackedRgba::rgb(220, 80, 80),
             warning: ftui::PackedRgba::rgb(229, 192, 123),
+            model: ftui::PackedRgba::rgb(0x87, 0xaf, 0xd7),
         }
     }
 }
@@ -889,6 +892,12 @@ impl FtuiPalette {
             muted: parse(&theme.colors.muted, fallback.muted),
             error: parse(&theme.colors.error, fallback.error),
             warning: parse(&theme.colors.warning, fallback.warning),
+            // Same hue on both grounds; the light one is darker for contrast.
+            model: if theme.is_light() {
+                ftui::PackedRgba::rgb(0x2f, 0x6b, 0x9a)
+            } else {
+                fallback.model
+            },
         }
     }
 }
@@ -14230,6 +14239,7 @@ fn render_compact_status(
     }
     let context_width = display_width(&context) + size.as_deref().map_or(0, display_width);
     let model = sanitize(&snapshot.model);
+    let model_name = model.to_string();
     let effort = sanitize(snapshot.thinking.as_deref().unwrap_or("")).to_uppercase();
     let model_and_effort = if effort.is_empty() || effort == "OFF" {
         model.into_owned()
@@ -14241,13 +14251,17 @@ fn render_compact_status(
     } else {
         width.saturating_sub(context_width + 3)
     };
-    if model_width > 0 {
-        push(
-            truncate_with_ellipsis(&model_and_effort, model_width, "…"),
+    let shown_model = if model_width > 0 {
+        truncate_with_ellipsis(&model_and_effort, model_width, "…").to_owned()
+    } else {
+        String::new()
+    };
+    let model_pushed = model_width > 0
+        && push(
+            shown_model.clone(),
             ftui::Style::new().bold().fg(palette.accent),
             None,
         );
-    }
     // Match the usage board's xterm colors (167, 179, 108).
     let color = match pct {
         80.. => ftui::PackedRgba::rgb(215, 95, 95),
@@ -14275,6 +14289,27 @@ fn render_compact_status(
         && let Some(branch) = &snapshot.vcs
     {
         push(sanitize(branch).into_owned(), muted, None);
+    }
+    // Only the name takes its own color; " · HIGH" and the cut mark keep the
+    // old style. The text and its width are the ones fitted above.
+    if model_pushed && !spans.is_empty() {
+        let name_len = model_name.len();
+        let (name, rest) = if shown_model.starts_with(&model_name) && name_len < shown_model.len() {
+            shown_model.split_at(name_len)
+        } else {
+            (shown_model.as_str(), "")
+        };
+        let rest = rest.to_string();
+        spans[0] = ftui::text::Span::styled(
+            name.to_string(),
+            ftui::Style::new().bold().fg(palette.model),
+        );
+        if !rest.is_empty() {
+            spans.insert(
+                1,
+                ftui::text::Span::styled(rest, ftui::Style::new().bold().fg(palette.accent)),
+            );
+        }
     }
     spans
 }
@@ -40508,6 +40543,53 @@ mod tests {
         sim.send(PiFtuiMsg::SuspendFinished(Ok((100, 30))));
         sim.send(PiFtuiMsg::Term(Event::Tick));
         assert_eq!(sim.model().shape_writes.last(), Some(&"\x1b[2 q"));
+    }
+
+    #[test]
+    fn the_model_name_has_its_own_color_per_theme() {
+        let dark = FtuiPalette::from_theme(&crate::theme::Theme::dark());
+        let light = FtuiPalette::from_theme(&crate::theme::Theme::light());
+        assert_eq!(dark.model, ftui::PackedRgba::rgb(0x87, 0xaf, 0xd7));
+        assert_eq!(FtuiPalette::default().model, dark.model);
+        assert_eq!(light.model, ftui::PackedRgba::rgb(0x2f, 0x6b, 0x9a));
+        let snapshot = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("Opus 5.6"),
+            thinking: Some(String::from("high")),
+            mode: String::from("act"),
+            context_pct: 42,
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        for palette in [dark, light] {
+            let spans = render_compact_status(&snapshot, 80, &palette, None);
+            assert_eq!(spans[0].as_str(), "Opus 5.6");
+            let fg = |i: usize| spans[i].style.and_then(|style| style.fg);
+            assert_eq!(fg(0), Some(palette.model));
+            // the thinking level keeps the old accent, bold, undimmed
+            assert_eq!(spans[1].as_str(), " · HIGH");
+            assert_eq!(fg(1), Some(palette.accent));
+            assert!(!spans[0].style.unwrap().attrs.is_some_and(|a| a.contains(ftui::style::StyleFlags::DIM)));
+            // the separator after it is untouched
+            assert_eq!(spans[2].as_str(), " │ ");
+            assert_eq!(fg(2), Some(palette.muted));
+        }
+        // a cut name keeps the name color and never grows past the width
+        let long = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("DeepSeek V4 Pro"),
+            ..snapshot
+        };
+        let spans = render_compact_status(&long, 14, &dark, None);
+        let total: usize = spans.iter().map(|span| display_width(span.as_str())).sum();
+        assert!(total <= 14, "{spans:?}");
+        assert!(spans[0].as_str().ends_with('…'), "{spans:?}");
+        assert_eq!(spans[0].style.and_then(|style| style.fg), Some(dark.model));
+        // a model without a thinking level is one span
+        let plain = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("GPT"),
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        let spans = render_compact_status(&plain, 40, &dark, None);
+        assert_eq!(spans[0].as_str(), "GPT");
+        assert_eq!(spans[0].style.and_then(|style| style.fg), Some(dark.model));
     }
 
     fn status_text(window: u32, width: usize) -> Vec<String> {
