@@ -92,6 +92,10 @@ impl<'a> Doc<'a> {
     fn line_end(&self, l: usize) -> usize {
         self.lines.get(l + 1).map_or(self.n(), |s| s - 1)
     }
+    /// The first cell of the line that is not whitespace, if any.
+    fn first_non_blank(&self, l: usize) -> Option<usize> {
+        (self.line_start(l)..self.line_end(l)).find(|&i| !self.cell(i).ws)
+    }
     fn cell(&self, i: usize) -> Cell {
         let g = self.g(i);
         let c = g.chars().next().unwrap_or(' ');
@@ -346,6 +350,51 @@ struct Session {
 
 const HISTORY: usize = 200;
 
+/// The insert-mode chord that acts as Esc: the first key is typed at once;
+/// the second, pressed right after it, takes the first back.
+pub const INSERT_ESCAPE: [char; 2] = ['j', 'f'];
+
+/// Tracks the first key of [`INSERT_ESCAPE`] after it was typed. Pure: the
+/// adapter tells it where the caret is and whether the draft was replaced.
+#[derive(Debug, Default)]
+pub struct EscapeChord {
+    armed: Option<(usize, u64)>,
+}
+
+impl EscapeChord {
+    /// Any other event ends the chance.
+    pub fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    /// The first key was just typed; `caret` is the byte offset after it.
+    pub fn arm(&mut self, caret: usize, generation: u64) {
+        self.armed = Some((caret, generation));
+    }
+
+    /// Whether `key` completes the chord now. On success: the byte range of
+    /// the first key to take back. The chance is used up either way.
+    pub fn completes(
+        &mut self,
+        key: char,
+        text: &str,
+        caret: usize,
+        generation: u64,
+        selecting: bool,
+    ) -> Option<Span<usize>> {
+        let (armed_caret, armed_generation) = self.armed.take()?;
+        if key != INSERT_ESCAPE[1]
+            || selecting
+            || caret != armed_caret
+            || generation != armed_generation
+        {
+            return None;
+        }
+        let before = text.get(..caret)?.strip_suffix(INSERT_ESCAPE[0])?;
+        Some(before.len()..caret)
+    }
+}
+
 /// The `editor_mode` setting: `Ok(true)` turns the mode on. An unknown value
 /// is an `Err` with the warning to show; the keys then stay as they are.
 pub fn parse_setting(value: Option<&str>) -> Result<bool, String> {
@@ -589,6 +638,8 @@ impl Helix {
                     'e' => d.line_start(if d.line_start(last) == n && last > 0 { last - 1 } else { last }),
                     'h' => d.line_start(line),
                     'l' => d.line_end(line).saturating_sub(1).max(d.line_start(line)),
+                    // A blank line keeps the cursor where it is, as hx does.
+                    's' => d.first_non_blank(line).unwrap_or_else(|| r.cursor()),
                     _ => return handled,
                 };
                 r.put(&d, target, ext)
@@ -635,6 +686,22 @@ impl Helix {
                     let (start, end) = (d.line_start(sl), d.line_start(el + 1));
                     let whole = r.from() == start && r.to() == end;
                     R { a: start, h: d.line_start(el + count + usize::from(whole)) }
+                }
+                // extend_line_up, then extend_to_line_bounds (the user's `X`).
+                // The head moves up like `k`, keeping its column; the
+                // selection then grows to whole lines and keeps its direction.
+                'X' => {
+                    keep_col = true;
+                    let pos = r.cursor();
+                    let line = d.line_of(pos);
+                    let col = self.want_col.unwrap_or(pos - d.line_start(line));
+                    self.want_col = Some(col);
+                    let to = line.saturating_sub(count);
+                    let m = r.put(&d, (d.line_start(to) + col).min(d.line_end(to)), true);
+                    let first = d.line_of(m.from());
+                    let last = d.line_of(if m.to() > m.from() { m.to() - 1 } else { m.to() });
+                    let (start, end) = (d.line_start(first), d.line_start(last + 1));
+                    if m.h < m.a { R { a: end, h: start } } else { R { a: start, h: end } }
                 }
                 '%' => R { a: 0, h: n },
                 ';' => {
@@ -696,9 +763,7 @@ impl Helix {
                 self.store_insert(d, r.to());
             }
             'I' => {
-                let start = d.line_start(line);
-                let end = d.line_end(line);
-                let at = (start..end).find(|&i| !d.cell(i).ws).unwrap_or(start);
+                let at = d.first_non_blank(line).unwrap_or_else(|| d.line_start(line));
                 self.start_insert(text, Kind::Point, before);
                 self.store_insert(d, at);
             }
@@ -940,6 +1005,95 @@ mod tests {
         assert_eq!(sel("ab\ncd\nef", "jgl"), "d");
         assert_eq!(sel("ab\ncd\nef", "2gg"), "c");
         assert_eq!(sel("ab\ncd\nef\n", "ge"), "e");
+    }
+
+    // hx checked: gs goes to the first non-blank cell of the line
+    #[test]
+    fn goto_first_non_blank() {
+        assert_eq!(sel("  ab cd", "lllgs"), "a");
+        assert_eq!(sel("ab\n  cd\nef", "jlllgs"), "c");
+        assert_eq!(sel("ab\n  cd\nef", "jgs"), "c");
+        // select mode extends from the anchor
+        assert_eq!(sel("  ab cd", "vlllgs"), "  a");
+        // a blank or whitespace-only line keeps the cursor where it is
+        assert_eq!(sel("ab\n\ncd", "jgs"), sel("ab\n\ncd", "j"));
+        assert_eq!(sel("ab\n  \ncd", "jlgs"), sel("ab\n  \ncd", "jl"));
+        assert_eq!(sel("ab\n  \ncd", "jgs"), sel("ab\n  \ncd", "j"));
+        // and the cursor really stays: the next key acts from the same cell
+        assert_eq!(after("ab\n  \ncd", "jlgsx"), after("ab\n  \ncd", "jlx"));
+    }
+
+    #[test]
+    fn escape_chord_completes_only_right_after_its_first_key() {
+        let mut c = EscapeChord::default();
+        assert_eq!(INSERT_ESCAPE, ['j', 'f']);
+        // not armed: the second key is text
+        assert_eq!(c.completes('f', "j", 1, 0, false), None);
+        // armed at the caret after the j
+        c.arm(1, 0);
+        assert_eq!(c.completes('f', "j", 1, 0, false), Some(0..1));
+        // the chance is used up
+        assert_eq!(c.completes('f', "j", 1, 0, false), None);
+        // a text before it is fine, and the range is the last char only
+        c.arm(4, 7);
+        assert_eq!(c.completes('f', "abcj", 4, 7, false), Some(3..4));
+        // another key, a moved caret, a replaced draft, a selection, a
+        // missing j: no chord
+        for (key, text, caret, generation, selecting) in [
+            ('x', "j", 1, 0, false),
+            ('f', "j", 0, 0, false),
+            ('f', "jj", 2, 0, false),
+            ('f', "j", 1, 1, false),
+            ('f', "j", 1, 0, true),
+            ('f', "a", 1, 0, false),
+        ] {
+            let mut c = EscapeChord::default();
+            c.arm(1, 0);
+            assert_eq!(
+                c.completes(key, text, caret, generation, selecting),
+                None,
+                "{key:?} {text:?} {caret} {generation} {selecting}"
+            );
+        }
+        // disarm ends it; a second arm follows the last j
+        let mut c = EscapeChord::default();
+        c.arm(1, 0);
+        c.disarm();
+        assert_eq!(c.completes('f', "j", 1, 0, false), None);
+        c.arm(1, 0);
+        c.arm(2, 0);
+        assert_eq!(c.completes('f', "jj", 2, 0, false), Some(1..2));
+        // a multi-byte char before the j keeps char boundaries
+        let mut c = EscapeChord::default();
+        c.arm("яj".len(), 0);
+        assert_eq!(c.completes('f', "яj", "яj".len(), 0, false), Some(2..3));
+    }
+
+    // hx checked (config X = extend_line_up + extend_to_line_bounds): the
+    // result of `d` after the keys.
+    #[test]
+    fn big_x_extends_up_and_to_line_bounds() {
+        let gone = |text: &str, keys: &str| {
+            after(text, &format!("{keys}d")).trim_end_matches('\n').to_string()
+        };
+        let t = "ab\ncd\nef";
+        assert_eq!(gone(t, "X"), "cd\nef", "first line");
+        assert_eq!(gone(t, "jX"), "ef", "middle line");
+        assert_eq!(gone(t, "jjX"), "ab", "last line, no newline");
+        assert_eq!(gone("ab\ncd\nef\n", "jjX"), "ab", "last line with a newline");
+        assert_eq!(gone(t, "jjXX"), "", "repeated");
+        assert_eq!(gone(t, "jjlX"), "ab", "from inside a line");
+        assert_eq!(gone(t, "jjxX"), "ab", "after x");
+        assert_eq!(gone(t, "jxxX"), "ab\nef", "two lines shrink to the first");
+        assert_eq!(gone(t, "jxXX"), "ef");
+        assert_eq!(gone(t, "jjxXX"), "");
+        assert_eq!(gone(t, "jj2X"), "", "count");
+        assert_eq!(gone(t, "jj5X"), "", "count beyond the top");
+        // select mode extends from the anchor
+        assert_eq!(gone(t, "jvX"), "ef");
+        assert_eq!(gone(t, "jjvX"), "ab");
+        // the column survives the vertical move
+        assert_eq!(gone("a\nbbb\nc", "jlljX"), "a");
     }
 
     // 6 (hx checked)

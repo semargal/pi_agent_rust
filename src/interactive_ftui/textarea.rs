@@ -1091,6 +1091,44 @@ impl TextArea {
         self.ensure_cursor_visible();
     }
 
+    /// Take back the char just typed before the caret (`range`) so that the
+    /// history looks as if it was never typed. The typing group that holds it
+    /// is undone and its other chars are typed again as one group. A group
+    /// that is not plain typing up to the caret falls back to one deletion.
+    /// A group that held only that char leaves its redo entry behind.
+    pub fn take_back_typed(&mut self, range: Range<usize>) -> bool {
+        let before = self.text();
+        let caret = self.cursor_byte();
+        if range.end != caret
+            || range.start >= range.end
+            || self.editor.selection().is_some()
+            || before.get(range.clone()).is_none()
+        {
+            return false;
+        }
+        if self.editor.can_undo() {
+            self.editor.undo();
+            let after = self.editor.text();
+            let start = self.cursor_byte();
+            let gone = before.len().saturating_sub(after.len());
+            let plain = start <= range.start
+                && start + gone == caret
+                && before.get(..start) == after.get(..start)
+                && before.get(caret..) == after.get(start..)
+                && before.get(start..range.start).is_some();
+            if plain {
+                let keep: String = before[start..range.start].to_owned();
+                for ch in keep.chars() {
+                    self.editor.insert_char(ch);
+                }
+                self.ensure_cursor_visible();
+                return true;
+            }
+            self.editor.redo();
+        }
+        self.replace_range(range, "")
+    }
+
     /// Undo last edit.
     pub fn undo(&mut self) {
         self.editor.undo();

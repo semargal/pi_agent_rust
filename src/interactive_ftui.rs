@@ -2651,6 +2651,8 @@ pub struct PiFtuiModel {
     last_idle_escape: Option<Instant>,
     /// Helix-style modal editing of the input line; `None` keeps today's keys.
     helix: Option<helix::Helix>,
+    /// `j` just typed in Helix insert mode, waiting for the `f` that makes Esc.
+    escape_chord: helix::EscapeChord,
     /// A startup warning to show again if the first conversation reset
     /// clears the transcript.
     startup_warning: Option<String>,
@@ -3137,6 +3139,7 @@ impl PiFtuiModel {
             double_escape_action: DoubleEscapeAction::Rewind,
             last_idle_escape: None,
             helix: None,
+            escape_chord: helix::EscapeChord::default(),
             startup_warning: None,
             helix_generation: 0,
             cursor_shape: CursorShape::Bar,
@@ -7921,6 +7924,70 @@ impl PiFtuiModel {
         Cmd::tick(SPINNER_INTERVAL)
     }
 
+    /// The chord only counts for an insert-mode prompt: not with another
+    /// surface in front of it.
+    fn escape_chord_live(&self) -> bool {
+        self.helix_owns_input()
+            && self.picker.is_none()
+            && !self.custom_overlay_open()
+            && !self.suspending
+            && self
+                .helix
+                .as_ref()
+                .is_some_and(|hx| hx.mode() == helix::Mode::Insert)
+    }
+
+    /// Wraps `handle_term` for the Helix insert-mode chord. The first key is
+    /// typed as usual; the chord is checked only for the very next user
+    /// event. Anything else that comes from the user ends the chance.
+    fn handle_term_with_chord(&mut self, event: &Event) -> Cmd<PiFtuiMsg> {
+        let user_event = match event {
+            Event::Key(key) => key_event_is_input(key),
+            Event::Paste(_) | Event::Mouse(_) => true,
+            _ => false,
+        };
+        if !user_event || self.helix.is_none() {
+            return self.handle_term(event);
+        }
+        let mut chord = std::mem::take(&mut self.escape_chord);
+        let plain = |key: &ftui::KeyEvent, c: char| {
+            key.code == KeyCode::Char(c) && key.modifiers.is_empty()
+        };
+        if let Event::Key(key) = event
+            && plain(key, helix::INSERT_ESCAPE[1])
+            && self.escape_chord_live()
+        {
+            let text = self.input.text();
+            if let Some(range) = chord.completes(
+                helix::INSERT_ESCAPE[1],
+                &text,
+                self.input.cursor_byte(),
+                self.input.replacement_generation(),
+                self.input.selection_anchor_byte().is_some(),
+            ) && self.input.take_back_typed(range)
+            {
+                self.autocomplete.close();
+                self.helix_key(&ftui::KeyEvent::new(KeyCode::Escape));
+                return Cmd::none();
+            }
+        }
+        let first = match event {
+            Event::Key(key) => plain(key, helix::INSERT_ESCAPE[0]) && self.escape_chord_live(),
+            _ => false,
+        };
+        let before = (self.input.text().len(), self.input.replacement_generation());
+        let cmd = self.handle_term(event);
+        if first
+            && self.escape_chord_live()
+            && self.input.text().len() == before.0 + helix::INSERT_ESCAPE[0].len_utf8()
+            && self.input.replacement_generation() == before.1
+        {
+            self.escape_chord
+                .arm(self.input.cursor_byte(), self.input.replacement_generation());
+        }
+        cmd
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_term(&mut self, event: &Event) -> Cmd<PiFtuiMsg> {
         // The shell owns terminal input between release and completion.
@@ -9944,7 +10011,7 @@ impl Model for PiFtuiModel {
                 if self.handle_local_web_input(&event) {
                     Cmd::none()
                 } else {
-                    self.handle_term(&event)
+                    self.handle_term_with_chord(&event)
                 }
             }
             PiFtuiMsg::Remote(event) => self.handle_web_event(event),
@@ -40939,6 +41006,163 @@ mod tests {
             matches!(&message, PiMsg::System(text) if text.contains("not saved as the default"))
         });
         assert!(warned, "a warning is shown");
+    }
+
+    // ---- Helix `j` `f` in insert mode = Esc ----
+
+    fn hx_mode_of(sim: &ProgramSimulator<PiFtuiModel>) -> helix::Mode {
+        sim.model().helix.as_ref().expect("helix on").mode()
+    }
+
+    fn undo_shape(sim: &ProgramSimulator<PiFtuiModel>) -> (usize, usize) {
+        (
+            sim.model().input.undo_group_count(),
+            sim.model().input.undo_op_count(),
+        )
+    }
+
+    #[test]
+    fn j_then_f_leaves_insert_mode_like_esc_and_leaves_no_trace() {
+        // only jf: as `i` then Esc on an empty draft
+        let mut twin = helix_sim();
+        tap(&mut twin, KeyCode::Escape);
+        let mut sim = helix_sim();
+        type_str(&mut sim, "j");
+        assert_eq!(sim.model().input.text(), "j", "the j is inserted at once");
+        type_str(&mut sim, "f");
+        assert_eq!(sim.model().input.text(), "");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
+        assert_eq!(sim.model().input.cursor_byte(), twin.model().input.cursor_byte());
+        assert_eq!(
+            sim.model().input.selection_anchor_byte(),
+            twin.model().input.selection_anchor_byte()
+        );
+        assert_eq!(undo_shape(&sim), undo_shape(&twin), "no undo step of its own");
+        // nothing in the register: p pastes nothing
+        type_str(&mut sim, "p");
+        assert_eq!(sim.model().input.text(), "");
+
+        // after text, joined into its typing group
+        let mut twin = helix_sim();
+        type_str(&mut twin, "ab");
+        tap(&mut twin, KeyCode::Escape);
+        let mut sim = helix_sim();
+        type_str(&mut sim, "abjf");
+        assert_eq!(sim.model().input.text(), "ab");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
+        assert_eq!(sim.model().input.cursor_byte(), twin.model().input.cursor_byte());
+        assert_eq!(undo_shape(&sim), undo_shape(&twin));
+        // in the middle of the draft, and after a wide char
+        let mut sim = helix_sim();
+        type_str(&mut sim, "яz");
+        tap(&mut sim, KeyCode::Left);
+        type_str(&mut sim, "jf");
+        assert_eq!(sim.model().input.text(), "яz");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
+    }
+
+    #[test]
+    fn j_then_another_event_is_just_text() {
+        for (name, act) in [
+            ("jj then x", "jjx"),
+            ("j space f", "j f"),
+            ("j then letter", "jaf"),
+        ] {
+            let mut sim = helix_sim();
+            type_str(&mut sim, act);
+            assert_eq!(sim.model().input.text(), act, "{name}");
+            assert_eq!(hx_mode_of(&sim), helix::Mode::Insert, "{name}");
+        }
+        // an arrow in between
+        let mut sim = helix_sim();
+        type_str(&mut sim, "j");
+        tap(&mut sim, KeyCode::Left);
+        type_str(&mut sim, "f");
+        assert_eq!(sim.model().input.text(), "fj");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Insert);
+        // a paste in between, and a pasted jf
+        let mut sim = helix_sim();
+        type_str(&mut sim, "j");
+        sim.inject_event(Event::Paste(ftui::PasteEvent::new("x", true)));
+        type_str(&mut sim, "f");
+        assert_eq!(sim.model().input.text(), "jxf");
+        let mut sim = helix_sim();
+        sim.inject_event(Event::Paste(ftui::PasteEvent::new("jf", true)));
+        assert_eq!(sim.model().input.text(), "jf");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Insert);
+        // a mouse event in between
+        let mut sim = helix_sim();
+        type_str(&mut sim, "j");
+        sim.inject_event(mouse(MouseEventKind::Moved, 0, 0));
+        type_str(&mut sim, "f");
+        assert_eq!(sim.model().input.text(), "jf");
+        // a replaced draft: the same caret byte, another draft
+        let mut sim = helix_sim();
+        type_str(&mut sim, "j");
+        sim.model_mut().input.set_text("j");
+        sim.model_mut().input.move_to_document_end();
+        type_str(&mut sim, "f");
+        assert_eq!(sim.model().input.text(), "jf");
+        // the last j wins
+        let mut sim = helix_sim();
+        type_str(&mut sim, "jjf");
+        assert_eq!(sim.model().input.text(), "j");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
+    }
+
+    #[test]
+    fn j_then_enter_sends_the_j() {
+        let (_tx, rx) = mpsc::channel();
+        let (submit_tx, commands) = mpsc::channel();
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_editor_mode(Some("helix"));
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "j");
+        tap(&mut sim, KeyCode::Enter);
+        assert!(matches!(
+            commands.try_iter().collect::<Vec<_>>().as_slice(),
+            [UiCommand::Prompt(text)] if text == "j"
+        ));
+    }
+
+    #[test]
+    fn the_chord_is_off_without_helix_and_in_cards_and_login() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "jf");
+        assert_eq!(sim.model().input.text(), "jf");
+
+        let mut sim = helix_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::LoginPending {
+            provider: Some("anthropic".into()),
+            accepts_empty_input: false,
+        }));
+        type_str(&mut sim, "jf");
+        assert_eq!(sim.model().displayed_editor().text(), "jf", "a key is typed as is");
+
+        let mut sim = helix_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "q",
+            "input",
+            serde_json::json!({"title": "Reply"}),
+        ))));
+        type_str(&mut sim, "jf");
+        assert_eq!(sim.model().input.text(), "jf");
+    }
+
+    #[test]
+    fn the_chord_during_a_turn_is_only_the_first_esc() {
+        let (mut sim, control) = working_helix_sim();
+        type_str(&mut sim, "jf");
+        assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
+        assert!(control.snapshot().accepting_input, "the turn is not aborted");
+        // the next Esc is the one that aborts, as before
+        tap(&mut sim, KeyCode::Escape);
+        assert!(!control.snapshot().accepting_input);
     }
 }
 
