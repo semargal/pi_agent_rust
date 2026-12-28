@@ -1610,6 +1610,10 @@ pi validation-broker status --store slots.jsonl --format json
 
 ## Configuration
 
+Helix keys, next-message suggestions and a bundled Claude subscription provider
+are off by default. The first interactive start offers them once; change them
+any time in `/settings` ([details](docs/settings.md#optional-features-and-the-first-start-screen)).
+
 Pi reads configuration from `~/.pi/agent/settings.json`. Keys are shown in
 their canonical snake_case form below, but every field also accepts the
 original TypeScript Pi's camelCase spelling (e.g. `defaultProvider`,

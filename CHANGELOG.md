@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **First-start options screen and a bundled Claude Code provider.**
+  Helix keys (`editor_mode`), next-message suggestions (`prompt_suggestions`, now off by default) and the Claude subscription provider (`claude_code_provider`, bundled in the binary and loaded through the normal extension policy) are offered once on the first interactive start and can be changed in `/settings` at any time, with effect at once. The screen is recorded with `options_offered`.
+
 - **Authenticated terminal session restoration (OSC 7577).**
   Classic TUI and FrankenTUI advertise the exact saved session and working directory after an accepted save, including during the first active turn. Resume commands preserve reviewed launch restrictions and the current approval mode, omit prompts and credentials, and decline unsupported launch authority. Explicit quit and committed session replacement retire old records; terminal loss retains them, and foreground reacquisition issues a fresh authenticated report.
 - **Morse inference provider and public model discovery (`#291`).**

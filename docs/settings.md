@@ -587,12 +587,59 @@ Legacy aliases: `steeringMode`, `followUpMode`.
   a message to fork a new session from), `tree`, or `none`. The default
   interactive UI defaults to `rewind`, as OMP does; `--classic` defaults to
   `tree` and has no `rewind`. Alias: `doubleEscapeAction`.
+- `editor_mode` (string): `helix` turns on Helix-style modal keys in the input
+  line; `default` or unset keeps the normal keys. Default: unset (normal keys).
+  Costs nothing. Alias: `editorMode`.
+- `prompt_suggestions` (bool): show a dim next-message suggestion in the empty
+  input after an answer. Tab accepts it. Default `false`. It costs one extra
+  small request to your model after each answer. Alias: `promptSuggestions`.
+- `claude_code_provider` (bool): load the bundled Claude Code provider, so you
+  can use your Claude subscription as a model provider. Default `false`. It
+  needs `claude` (logged in), `node`, and an installed Pi with its
+  `pi-claude-code` package and model cache. Set `PI_CLAUDE_PI_DIR` if Pi is
+  not in `~/.pi/agent`. rpi installs nothing. If you already have your own
+  extension that registers the provider `claude-code`, yours is used and the
+  bundled one is not loaded. Alias: `claudeCodeProvider`.
+- `options_offered` (u32): the version of the first-start screen you have seen.
+  Set by rpi when you press Enter or Esc on that screen. Alias: `optionsOffered`.
 - `editor_padding_x` (u32): Horizontal editor padding (clamped to 0–3). Default `0`.
 - `autocomplete_max_visible` (u32): Max autocomplete rows (clamped 3–20). Default `5`.
 - `session_picker_input` (u32): Non-interactive session picker selection (1-based).
   Alias: `sessionPickerInput`.
 - `quiet_startup` (bool): Suppress the startup header.
 - `collapse_changelog` (bool): Condense “What’s New” output when present.
+
+#### Optional features and the first-start screen
+
+Three features are off until you turn them on: Helix keys (`editor_mode`),
+next-message suggestions (`prompt_suggestions`), and the Claude Code provider
+(`claude_code_provider`). On the first interactive start, once the session is
+ready, rpi shows one screen with these rows:
+
+```text
+Input keys             Normal  /  Helix
+Suggest next message   Off     /  On
+Claude subscription    Off     /  On
+```
+
+- Up/Down (or `j`/`k`) pick a row. Left/Right or Space change it.
+- Enter saves the shown rows to your own settings file. Esc keeps the defaults.
+- Either key records that you saw the screen (`options_offered`), so it shows
+  once. Nothing is written to a project file.
+- A row is hidden when its setting already has a value in any settings file.
+  The Claude row is also hidden when `claude` is not on `PATH`, or when your own
+  `claude-code` extension exists. With no rows left, there is no screen.
+- The screen does not appear in print, RPC, ACP or non-tty runs, with
+  `--no-session`, or when the run starts with a prompt or file.
+
+Change the same options at any time with `/settings`: "Input keys", "Suggest
+next message" and "Claude subscription". Changes work at once. Helix on starts
+in insert mode and keeps your draft. Suggestions off cancels a running request.
+Turning Claude on loads it with a reload when that is safe, or tells you to
+restart. If `node`, the Pi folder or the `pi-claude-code` package is missing,
+the message names it and how to install it. Turning Claude off deletes nothing.
+These three choices go to your own settings file (or the file from
+`PI_CONFIG_PATH`), never to a project file.
 
 ### Compaction (defaults)
 

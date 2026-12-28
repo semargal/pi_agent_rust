@@ -153,7 +153,10 @@ automatic retry and provider fallback, automatic context compaction, steering
 and follow-up delivery, image resizing, persistent activation of the optional
 `eval`, `github`, `security_scan`, and `subagent` tools, thinking-block
 visibility, transcript spacing, the double-Escape action, and completion menu
-height. Type to filter
+height. It also holds three optional features, which are off by default and
+saved to your own settings file: input keys (normal or Helix), next-message
+suggestions, and the Claude subscription provider (see
+[Settings](settings.md#optional-features-and-the-first-start-screen)). Type to filter
 the list, press Enter to choose a setting, and press Enter again to save the
 selected value. Escape returns from a value list to settings, then closes the
 editor. Your unfinished prompt stays in the editor.
