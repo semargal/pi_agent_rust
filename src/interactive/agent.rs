@@ -1296,7 +1296,9 @@ impl PiApp {
             return None;
         }
         match msg {
-            PiMsg::ExtensionUiRequestTracked { .. }
+            // Suggestions exist only on the FTUI stack.
+            PiMsg::PromptSuggestion { .. }
+            | PiMsg::ExtensionUiRequestTracked { .. }
             | PiMsg::ExtensionUiRequestRetired { .. }
             | PiMsg::HandoffFinished { .. }
             | PiMsg::CompactionFinished { .. }

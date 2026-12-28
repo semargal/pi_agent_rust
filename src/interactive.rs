@@ -2334,6 +2334,8 @@ impl TerminalStatus {
 pub struct FtuiStatusSnapshot {
     /// The model's display label: catalog/`models.json` name, else the id.
     pub model: String,
+    /// `provider/id` of the live model; empty until the driver reports it.
+    pub model_id: String,
     pub thinking: Option<String>,
     /// Plan mode (`act` when off).
     pub mode: String,
@@ -2498,6 +2500,15 @@ pub enum PiMsg {
     AgentTimeCap {
         usage: Option<Usage>,
         message: String,
+    },
+    /// Reply to a next-message suggestion request. `epoch` ties it to the
+    /// request; `model` is the `provider/id` that answered; `None` means no
+    /// suggestion (error, timeout, `NONE` or a cancelled request).
+    PromptSuggestion {
+        epoch: u64,
+        owner_session_id: String,
+        model: String,
+        text: Option<String>,
     },
     /// A background title was durably installed. The UI only acknowledges
     /// it while the same session and name remain current.

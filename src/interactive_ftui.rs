@@ -75,6 +75,7 @@ mod info_commands;
 mod queued_compaction;
 pub mod session_pins;
 mod settings;
+mod suggest;
 mod textarea;
 mod transcript_drag;
 pub mod tool_progress;
@@ -2100,6 +2101,13 @@ pub enum UiCommand {
         title: Option<String>,
         owner_session_id: String,
     },
+    /// Ask the live model for one next-message suggestion. The reply is
+    /// display-only: it never enters the session. `epoch` is checked against
+    /// the shared cancel authority, so a cancelled ask never starts.
+    Suggest {
+        epoch: u64,
+        owner_session_id: String,
+    },
     /// `/fresh`: reset provider stream state (new stream session id and
     /// prompt cache key) without changing the transcript.
     Fresh,
@@ -2556,6 +2564,10 @@ pub struct PiFtuiModel {
     /// `/btw` availability. The driver prepares every side question against
     /// its live transcript and remembered credentials after the active turn.
     btw_client: Option<Arc<crate::btw::BtwClient>>,
+    /// Next-message suggestion: what is armed, asked or shown.
+    suggest: suggest::SuggestState,
+    /// Cancel authority shared with the driver's suggestion request.
+    suggest_control: Arc<suggest::SuggestControl>,
     /// Background answers that arrived mid-turn, rendered at the turn boundary.
     ///
     /// `/tan` runs a child agent while the user keeps working, so its answer
@@ -3105,6 +3117,8 @@ impl PiFtuiModel {
             compaction_request: None,
             bash_request: None,
             btw_client: None,
+            suggest: suggest::SuggestState::default(),
+            suggest_control: Arc::default(),
             term: (80, 24),
             term_size_known: false,
             rendered_frame_height: std::cell::Cell::new(0),
@@ -3436,6 +3450,180 @@ impl PiFtuiModel {
     fn with_goal_events(mut self, receiver: Receiver<goal_control::Event>) -> Self {
         self.goal_rx = Some(Arc::new(Mutex::new(Some(receiver))));
         self
+    }
+
+    /// Turn next-message suggestions on or off; `control` is shared with the
+    /// driver so a cancel here stops its request.
+    #[must_use]
+    pub(crate) fn with_prompt_suggestions(
+        mut self,
+        enabled: bool,
+        control: Arc<suggest::SuggestControl>,
+    ) -> Self {
+        self.suggest.enabled = enabled;
+        self.suggest_control = control;
+        self
+    }
+
+    /// The browser mirror must not carry the dim suggestion text.
+    fn suggest_hides_web_input(&self) -> bool {
+        self.suggest
+            .active
+            .as_ref()
+            .is_some_and(|active| active.text.is_some())
+    }
+
+    /// Stop the request and forget any suggestion.
+    fn drop_suggestion(&mut self) {
+        self.suggest.armed = false;
+        if self.suggest.active.take().is_some() {
+            self.suggest_control.cancel();
+        }
+        self.input.set_placeholder("");
+    }
+
+    /// The editor is idle and empty, nothing else owns it, and no turn
+    /// follows by itself.
+    fn suggestion_allowed(&self) -> bool {
+        let queued = self.live_turn_control().is_some_and(|control| {
+            let snapshot = control.snapshot();
+            snapshot.pending_steering + snapshot.pending_follow_up > 0
+        });
+        self.suggest.enabled
+            && self.state == AgentUiState::Ready
+            && self.displayed_session_id.is_some()
+            && self.input.is_empty()
+            && self.input_active()
+            && self.busy.is_none()
+            && self.active_ask.is_none()
+            && self.active_ext.is_none()
+            && self.input_card_queue.is_empty()
+            && self.login_pending.is_none()
+            && self.login_draft.is_none()
+            && self.picker.is_none()
+            && !self.custom_overlay_open()
+            && !self.browser_panel_open()
+            && !self.settings_pending
+            && !self.suspending
+            && !self.handoff_in_progress()
+            && self.compaction_request.is_none()
+            && self.bash_request.is_none()
+            && self.mcp_auth_request.is_none()
+            && self.replaying_input.is_none()
+            && self.queued_compaction.is_none()
+            && self.pending_input_restores.is_empty()
+            && self.pending_goal_inputs.is_empty()
+            && self.goal_draft.is_none()
+            && self.card_draft_snapshot.is_none()
+            && !self.has_fork_draft()
+            && !self.completion_visible()
+            && self.live_goal().is_none()
+            && !queued
+    }
+
+    fn live_model_id(&self) -> &str {
+        self.status_snapshot
+            .as_ref()
+            .map_or("", |snapshot| snapshot.model_id.as_str())
+    }
+
+    /// Run at the end of every update: a suggestion lives only while its
+    /// conditions hold. Starts the one request a finished answer owes.
+    fn reconcile_suggestion(&mut self) {
+        if !self.suggest.enabled && self.suggest.active.is_none() {
+            self.suggest.armed = false;
+            return;
+        }
+        let allowed = self.suggestion_allowed();
+        if let Some(active) = &self.suggest.active {
+            let model = self.live_model_id();
+            let valid = allowed
+                && self.suggest_control.is_current(active.epoch)
+                && self.displayed_session_id.as_deref() == Some(active.session.as_str())
+                && (active.model.is_empty() || model.is_empty() || active.model == model);
+            if !valid {
+                self.suggest.active = None;
+                self.suggest_control.cancel();
+            }
+        }
+        if std::mem::take(&mut self.suggest.armed)
+            && allowed
+            && self.suggest.active.is_none()
+            && let Some(session) = self.displayed_session_id.clone()
+        {
+            let epoch = self.suggest_control.epoch();
+            let command = UiCommand::Suggest {
+                epoch,
+                owner_session_id: session.clone(),
+            };
+            if self.try_send_command(command) {
+                self.suggest.active = Some(suggest::Active {
+                    epoch,
+                    session,
+                    model: self.live_model_id().to_string(),
+                    text: None,
+                });
+            }
+        }
+        let text = self
+            .suggest
+            .active
+            .as_ref()
+            .and_then(|active| active.text.clone())
+            .unwrap_or_default();
+        self.input.set_placeholder(&text);
+    }
+
+    fn take_suggestion_reply(
+        &mut self,
+        epoch: u64,
+        owner_session_id: &str,
+        model: &str,
+        text: Option<String>,
+    ) {
+        let live = self.live_model_id().to_string();
+        let Some(active) = self.suggest.active.as_mut() else {
+            return;
+        };
+        if active.epoch != epoch
+            || active.text.is_some()
+            || !self.suggest_control.is_current(epoch)
+            || active.session != owner_session_id
+        {
+            return;
+        }
+        let same_model = |known: &str| known.is_empty() || model.is_empty() || known == model;
+        if !same_model(&active.model) || !same_model(&live) {
+            self.suggest.active = None;
+            self.suggest_control.cancel();
+            return;
+        }
+        match text.and_then(|raw| suggest::clean_suggestion(&raw)) {
+            Some(clean) => active.text = Some(clean),
+            None => self.suggest.active = None,
+        }
+    }
+
+    /// Tab: move the visible suggestion into the empty input, caret at the end.
+    fn accept_suggestion(&mut self) -> bool {
+        let Some(text) = self
+            .suggest
+            .active
+            .as_ref()
+            .and_then(|active| active.text.clone())
+        else {
+            return false;
+        };
+        if !self.input.is_empty() || !self.input_active() {
+            return false;
+        }
+        self.drop_suggestion();
+        self.input.insert_text(&text);
+        if let Some(hx) = self.helix.as_mut() {
+            hx.to_insert();
+        }
+        self.detach_edited_history();
+        true
     }
 
     /// The `/btw` client for mid-turn side questions.
@@ -4519,6 +4707,7 @@ impl PiFtuiModel {
                 self.push_entry(EntryRole::Error, sanitize(&message).into_owned());
             }
             PiMsg::AgentStart => {
+                self.suggest.answered = false;
                 self.state = AgentUiState::Working;
                 self.autocomplete.close();
                 if self.picker.as_ref().is_some_and(|picker| {
@@ -4543,6 +4732,9 @@ impl PiFtuiModel {
                 // Adversarial-content safety: agent/tool text is sanitized
                 // before it can ever reach a frame.
                 self.streaming.push_str(&sanitize(&delta));
+                if !delta.trim().is_empty() {
+                    self.suggest.answered = true;
+                }
             }
             PiMsg::ThinkingDelta(delta) => {
                 self.thinking.push_str(&sanitize(&delta));
@@ -4635,9 +4827,11 @@ impl PiFtuiModel {
             }
             PiMsg::AgentDone {
                 usage,
-                error_message,
                 stop_reason,
+                error_message,
             } => {
+                let clean_end =
+                    error_message.is_none() && stop_reason == crate::model::StopReason::Stop;
                 let operation_running = self.handoff_in_progress()
                     || self.compaction_request.is_some()
                     || self.mcp_auth_request.is_some()
@@ -4666,8 +4860,22 @@ impl PiFtuiModel {
                 self.thinking.clear();
                 self.drain_deferred_notes();
                 self.settle_pending_cards();
+                // A goal or loop turn is followed by another one by itself.
+                if std::mem::take(&mut self.suggest.answered)
+                    && clean_end
+                    && self.live_goal().is_none()
+                {
+                    self.suggest.armed = true;
+                }
             }
+            PiMsg::PromptSuggestion {
+                epoch,
+                owner_session_id,
+                model,
+                text,
+            } => self.take_suggestion_reply(epoch, &owner_session_id, &model, text),
             PiMsg::AgentError(err) => {
+                self.suggest.answered = false;
                 self.program_status.resting = TerminalStatus::Error;
                 self.dismiss_pending_interactions();
                 // Pinned above the editor, dismiss-on-send.
@@ -4702,6 +4910,7 @@ impl PiFtuiModel {
                 if let Some((provider, model)) = model
                     && let Some(snapshot) = &mut self.status_snapshot
                 {
+                    snapshot.model_id = format!("{provider}/{model}");
                     snapshot.model = self
                         .model_names
                         .get(&format!("{provider}/{model}"))
@@ -6144,6 +6353,7 @@ impl PiFtuiModel {
                         let target = format!("{provider}/{model}");
                         // Unknown (pass-through) models are judged by the driver.
                         if let Some((level, info)) = level.zip(self.model_info.get(&target))
+                            && !info.levels.is_empty()
                             && !info.levels.contains(&level)
                         {
                             let message = unsupported_thinking_level(level, &info.levels);
@@ -7304,6 +7514,10 @@ impl PiFtuiModel {
     }
 
     fn try_send_command(&self, command: UiCommand) -> bool {
+        // Any other command means the user moved on: stop a running suggestion.
+        if !matches!(command, UiCommand::Suggest { .. }) {
+            self.suggest_control.cancel();
+        }
         if let Some(tx) = &self.submit_tx {
             if let Some(slot) = &self.turn_control {
                 let mut state = slot
@@ -8168,6 +8382,18 @@ impl PiFtuiModel {
                         actions.contains(&AppAction::Tab),
                     )
                 {
+                    return Cmd::none();
+                }
+                // Tab takes a visible suggestion, unless the user bound Tab
+                // to something else or removed its default binding.
+                let tab_like = actions.contains(&AppAction::Tab)
+                    || (key.code == KeyCode::Tab
+                        && key.modifiers.is_empty()
+                        && actions.is_empty()
+                        && !binding
+                            .as_ref()
+                            .is_some_and(|b| self.keybindings.is_removed_default_binding(b)));
+                if tab_like && self.accept_suggestion() {
                     return Cmd::none();
                 }
                 // Helix keys come before the catalog: in normal mode a plain
@@ -9084,6 +9310,7 @@ impl PiFtuiModel {
         messages: Vec<crate::interactive::ConversationMessage>,
         status: Option<String>,
     ) {
+        self.drop_suggestion();
         self.retire_tool_progress();
         self.current_tool = None;
         self.transcript.clear();
@@ -10098,6 +10325,7 @@ impl Model for PiFtuiModel {
         self.apply_goal_input_restores();
         self.discard_stale_image_pastes();
         self.close_stale_autocomplete();
+        self.reconcile_suggestion();
         self.reconcile_browser_session();
         // Reset as soon as ownership changes, even if a modal opens and
         // closes without receiving a mouse event between those updates.
@@ -10625,6 +10853,7 @@ impl PiFtuiModel {
                 .web_remote
                 .as_ref()
                 .is_some_and(|web| !self.web_editor_available() || !web.has_live_draft())
+                || self.suggest_hides_web_input()
                 || scope.is_some_and(|scope| scope.is_sensitive(&self.displayed_editor().text()))
             {
                 self.hide_web_region(regions.input);
@@ -11394,6 +11623,84 @@ async fn run_btw_command(
         let _ = tx.send(PiMsg::SessionSystemNote {
             owner_session_id,
             message,
+        });
+    });
+}
+
+/// Next-message suggestion in the driver. The request goes to the provider
+/// the session uses right now, with bounded and screened context, no tools
+/// and no session writes. A refused screening sends an empty reply that
+/// frees the UI; a cancelled or outdated ask sends nothing.
+async fn run_suggest_command(
+    handle: &crate::sdk::AgentSessionHandle,
+    epoch: u64,
+    owner_session_id: String,
+    control: &Arc<suggest::SuggestControl>,
+    agent_tx: &Sender<PiMsg>,
+    runtime_handle: &asupersync::runtime::RuntimeHandle,
+) {
+    if !control.is_current(epoch) {
+        return;
+    }
+    let Ok(current_session_id) = handle
+        .with_session(|session| session.header.id.clone())
+        .await
+    else {
+        return;
+    };
+    if current_session_id != owner_session_id {
+        return;
+    }
+    let agent = &handle.session().agent;
+    let (provider_name, model_id) = handle.model();
+    let model = format!("{provider_name}/{model_id}");
+    let entry = handle.session().current_model_entry();
+    let thinking = entry
+        .as_ref()
+        .map_or(crate::model::ThinkingLevel::Off, |entry| {
+            entry.clamp_thinking_level(crate::model::ThinkingLevel::Off)
+        });
+    let options = suggest::request_options(
+        agent.stream_options(),
+        thinking,
+        entry.as_ref().map(|entry| entry.model.max_tokens),
+    );
+    let client = crate::btw::BtwClient::for_live_provider(
+        agent.provider(),
+        options,
+        agent.secrets_settings(),
+    );
+    let Ok(prepared) = client.prepare_with_agent_as(
+        agent,
+        suggest::SUGGEST_SYSTEM_PROMPT,
+        suggest::SUGGEST_REQUEST,
+    ) else {
+        let _ = agent_tx.send(PiMsg::PromptSuggestion {
+            epoch,
+            owner_session_id,
+            model,
+            text: None,
+        });
+        return;
+    };
+    let (abort, signal) = crate::agent::AbortHandle::new();
+    if !control.register(epoch, move || abort.abort()) {
+        return;
+    }
+    let tx = agent_tx.clone();
+    let control = Arc::clone(control);
+    runtime_handle.spawn(async move {
+        let text = client
+            .ask_prepared_abortable(prepared, Some(&signal))
+            .await
+            .ok()
+            .and_then(|reply| suggest::clean_suggestion(&reply));
+        control.finish(epoch);
+        let _ = tx.send(PiMsg::PromptSuggestion {
+            epoch,
+            owner_session_id,
+            model,
+            text,
         });
     });
 }
@@ -14053,14 +14360,20 @@ pub(crate) async fn run_set_thinking_command(
                     "Thinking level: {}",
                     thinking_level_label(handle, state.thinking_level)
                 );
-                if let Some(levels) = &levels {
+                // A fixed-reasoning model offers no levels to list.
+                if let Some(levels) = levels.as_ref().filter(|levels| !levels.is_empty()) {
                     text.push_str(&format!("\nAvailable: {}", thinking_levels_label(levels)));
                 }
                 PiMsg::System(text)
             }
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
-        Some(level) if levels.as_ref().is_some_and(|levels| !levels.contains(&level)) => {
+        // A fixed-reasoning model has an empty list and takes any level.
+        Some(level)
+            if levels
+                .as_ref()
+                .is_some_and(|levels| !levels.is_empty() && !levels.contains(&level)) =>
+        {
             let levels = levels.unwrap_or_default();
             PiMsg::AgentError(unsupported_thinking_level(level, &levels))
         }
@@ -14131,7 +14444,8 @@ async fn send_status_snapshot(
     agent_tx: &Sender<PiMsg>,
 ) {
     let entry = handle.session().current_model_entry();
-    let (_, model_id) = handle.model();
+    let (provider_id, model_id) = handle.model();
+    let live_id = format!("{provider_id}/{model_id}");
     let model = entry
         .as_ref()
         .map_or(model_id, |entry| entry.model.status_label());
@@ -14178,6 +14492,7 @@ async fn send_status_snapshot(
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
         crate::interactive::FtuiStatusSnapshot {
             model,
+            model_id: live_id,
             thinking: if entry
                 .as_ref()
                 .is_some_and(crate::models::ModelEntry::has_fixed_reasoning)
@@ -15738,6 +16053,9 @@ pub struct FtuiSettings {
     pub gh_path: Option<String>,
     /// The `editor_mode` setting, as written; `run` parses and warns.
     pub editor_mode: Option<String>,
+    /// The `prompt_suggestions` setting: a dim next-message suggestion in the
+    /// empty input after an answer.
+    pub prompt_suggestions: bool,
     /// Honour `disableMouseCapture` / `--no-mouse-capture` /
     /// `PI_NO_MOUSE_CAPTURE`, which the classic frontend already respects.
     /// With capture on, the terminal routes mouse events to the app and
@@ -15875,6 +16193,7 @@ pub fn run(
         markdown_spacing,
         gh_path,
         editor_mode,
+        prompt_suggestions,
         disable_mouse_capture,
         subagent_role_selection,
         cycle_models,
@@ -16038,6 +16357,9 @@ pub fn run(
     // follow-ups and aborts through it while the driver awaits the turn.
     let turn_control: TurnControlSlot = Arc::default();
     let driver_turn_control = Arc::clone(&turn_control);
+    // Cancel authority for the next-message suggestion request.
+    let suggest_control: Arc<suggest::SuggestControl> = Arc::default();
+    let driver_suggest_control = Arc::clone(&suggest_control);
     let command_registry: ExtensionCommandRegistry = Arc::default();
     let driver_command_registry = Arc::clone(&command_registry);
     let current_ask: CurrentAsk = Arc::default();
@@ -16686,6 +17008,20 @@ pub fn run(
                             )
                             .await;
                         }
+                        Ok(UiCommand::Suggest {
+                            epoch,
+                            owner_session_id,
+                        }) => {
+                            run_suggest_command(
+                                &handle,
+                                epoch,
+                                owner_session_id,
+                                &driver_suggest_control,
+                                &agent_tx,
+                                &runtime_handle,
+                            )
+                            .await;
+                        }
                         Ok(UiCommand::Tan(work)) => {
                             run_tan_command(
                                 &handle,
@@ -17015,6 +17351,7 @@ pub fn run(
         .with_turn_control(Arc::clone(&turn_control))
         .with_goal_events(goal_rx)
         .with_btw_client(btw_client)
+        .with_prompt_suggestions(prompt_suggestions, suggest_control)
         .with_ask_reply_channel(ask_reply_tx)
         .with_current_ask(current_ask)
         .with_palette(FtuiPalette::from_theme(theme))
@@ -26386,7 +26723,8 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Deploy?", "message": "Ship to prod?"}),
         ))));
-        let rendered = buffer_text(sim.capture_frame(50, 12), 50, 12);
+        // One row taller than main's 12: our two input rules take a row.
+        let rendered = buffer_text(sim.capture_frame(50, 13), 50, 13);
         assert!(rendered.contains("Deploy?"), "prompt missing: {rendered:?}");
         assert!(
             rendered.contains("demo-ext"),
@@ -40098,6 +40436,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "openai".into(),
                 model: "gpt-5-free".into(),
+                thinking: None,
             }
         );
     }
@@ -40177,12 +40516,11 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                // Main sends the level with the switch, in one command.
+                thinking: Some(crate::model::ThinkingLevel::Low),
             }
         );
-        assert_eq!(
-            submit.try_recv().expect("level"),
-            UiCommand::SetThinking(Some(crate::model::ThinkingLevel::Low))
-        );
+        assert!(submit.try_recv().is_err(), "no separate level command");
     }
 
     fn thinking_handle(
@@ -41008,6 +41346,773 @@ mod tests {
         assert!(warned, "a warning is shown");
     }
 
+    // ---- next-message suggestion ----
+
+    const SUGGEST_MODEL: &str = "claude-code/claude-opus-5-6";
+
+    struct SuggestRig {
+        sim: ProgramSimulator<PiFtuiModel>,
+        commands: mpsc::Receiver<UiCommand>,
+        control: Arc<suggest::SuggestControl>,
+        _agent_tx: mpsc::Sender<PiMsg>,
+    }
+
+    fn suggest_rig_with(enabled: bool, editor_mode: Option<&str>) -> SuggestRig {
+        let (agent_tx, rx) = mpsc::channel();
+        let (submit_tx, commands) = mpsc::channel();
+        let control = Arc::new(suggest::SuggestControl::default());
+        let mut model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_prompt_suggestions(enabled, Arc::clone(&control))
+            .with_alt_screen(true);
+        if editor_mode.is_some() {
+            model = model.with_editor_mode(editor_mode);
+        }
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.model_mut().displayed_session_id = Some("s1".into());
+        sim.model_mut().status_snapshot = Some(crate::interactive::FtuiStatusSnapshot {
+            model: "Opus".into(),
+            model_id: SUGGEST_MODEL.into(),
+            ..Default::default()
+        });
+        SuggestRig {
+            sim,
+            commands,
+            control,
+            _agent_tx: agent_tx,
+        }
+    }
+
+    fn suggest_rig() -> SuggestRig {
+        suggest_rig_with(true, None)
+    }
+
+    fn agent(rig: &mut SuggestRig, msg: PiMsg) {
+        rig.sim.send(PiFtuiMsg::Agent(msg));
+    }
+
+    fn done(stop_reason: StopReason, error_message: Option<&str>) -> PiMsg {
+        PiMsg::AgentDone {
+            usage: None,
+            stop_reason,
+            error_message: error_message.map(str::to_string),
+        }
+    }
+
+    /// One finished, successful answer.
+    fn finish_answer(rig: &mut SuggestRig) {
+        agent(rig, PiMsg::AgentStart);
+        agent(rig, PiMsg::TextDelta("All done. ".into()));
+        agent(rig, done(StopReason::Stop, None));
+    }
+
+    fn sent(rig: &SuggestRig) -> Vec<UiCommand> {
+        rig.commands.try_iter().collect()
+    }
+
+    /// Finish an answer and return the epoch of the one request it started.
+    fn ask_for_suggestion(rig: &mut SuggestRig) -> u64 {
+        finish_answer(rig);
+        let commands = sent(rig);
+        let [UiCommand::Suggest { epoch, owner_session_id }] = commands.as_slice() else {
+            panic!("expected exactly one suggestion request, got {commands:?}");
+        };
+        assert_eq!(owner_session_id, "s1");
+        *epoch
+    }
+
+    fn reply(rig: &mut SuggestRig, epoch: u64, model: &str, text: Option<&str>) {
+        agent(
+            rig,
+            PiMsg::PromptSuggestion {
+                epoch,
+                owner_session_id: "s1".into(),
+                model: model.into(),
+                text: text.map(str::to_string),
+            },
+        );
+    }
+
+    /// An answer, its request and a reply: the suggestion is on screen.
+    fn show_suggestion(rig: &mut SuggestRig, text: &str) -> u64 {
+        let epoch = ask_for_suggestion(rig);
+        reply(rig, epoch, SUGGEST_MODEL, Some(text));
+        epoch
+    }
+
+    fn shown(rig: &SuggestRig) -> Option<String> {
+        rig.sim
+            .model()
+            .suggest
+            .active
+            .as_ref()
+            .and_then(|active| active.text.clone())
+    }
+
+    fn prompt_row(rig: &SuggestRig, width: u16) -> (String, Option<(u16, u16)>, Vec<String>) {
+        let (frame, cursor) = frame_with_cursor(rig.sim.model(), width, 12);
+        let rows: Vec<String> = frame.lines().map(str::to_owned).collect();
+        let at = rows.iter().position(|row| row.contains('❯')).expect("prompt row");
+        (rows[at].clone(), cursor, rows[at + 1..].to_vec())
+    }
+
+    fn prompt_cell_is_dim(rig: &SuggestRig, width: u16, x: u16) -> bool {
+        let mut pool = ftui::render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(width, 12, &mut pool);
+        rig.sim.model().view(&mut frame);
+        let text = buffer_text(&frame.buffer, width, 12);
+        let y = u16::try_from(text.lines().position(|row| row.contains('❯')).unwrap()).unwrap();
+        frame
+            .buffer
+            .get(x, y)
+            .unwrap()
+            .attrs
+            .has_flag(ftui::render::cell::StyleFlags::DIM)
+    }
+
+    fn press(rig: &mut SuggestRig, code: KeyCode, modifiers: Modifiers) {
+        rig.sim.inject_event(key(code, modifiers));
+    }
+
+    // 2
+    #[test]
+    fn a_finished_answer_starts_exactly_one_suggestion_request() {
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        assert!(rig.control.is_current(epoch));
+        // Idle ticks and later events start nothing more.
+        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+            model: "Opus".into(),
+            model_id: SUGGEST_MODEL.into(),
+            ..Default::default()
+        }));
+        assert!(sent(&rig).is_empty());
+    }
+
+    // 7
+    #[test]
+    fn nothing_is_asked_before_an_answer_or_after_a_bad_end() {
+        // a turn without assistant text (a shell command, a compaction)
+        let mut rig = suggest_rig();
+        agent(&mut rig, PiMsg::AgentStart);
+        agent(&mut rig, done(StopReason::Stop, None));
+        assert!(sent(&rig).is_empty(), "no answer, no request");
+        // an aborted answer, a failed answer, and an answer with an error line
+        for (reason, error) in [
+            (StopReason::Aborted, Some("Aborted")),
+            (StopReason::Error, Some("provider failed")),
+            (StopReason::Stop, Some("late failure")),
+            (StopReason::Length, None),
+        ] {
+            let mut rig = suggest_rig();
+            agent(&mut rig, PiMsg::AgentStart);
+            agent(&mut rig, PiMsg::TextDelta("partial".into()));
+            agent(&mut rig, done(reason, error));
+            assert!(sent(&rig).is_empty(), "{reason:?} {error:?}");
+        }
+        // working: the request waits for the end of the turn
+        let mut rig = suggest_rig();
+        agent(&mut rig, PiMsg::AgentStart);
+        agent(&mut rig, PiMsg::TextDelta("streaming".into()));
+        assert!(sent(&rig).is_empty());
+        // the text of a finished turn does not arm the next one
+        agent(&mut rig, done(StopReason::Stop, None));
+        assert_eq!(sent(&rig).len(), 1);
+        agent(&mut rig, PiMsg::AgentStart);
+        agent(&mut rig, done(StopReason::Stop, None));
+        assert!(sent(&rig).is_empty());
+    }
+
+    // 7
+    #[test]
+    fn nothing_is_asked_while_another_surface_owns_the_input() {
+        let mut rig = suggest_rig();
+        agent(&mut rig, PiMsg::LoginPending {
+            provider: Some("anthropic".into()),
+            accepts_empty_input: false,
+        });
+        finish_answer(&mut rig);
+        assert!(sent(&rig).is_empty(), "login field");
+
+        let mut rig = suggest_rig();
+        rig.sim.model_mut().set_model_catalog(picker_catalog());
+        rig.sim.model_mut().route_model_command("");
+        assert!(rig.sim.model().picker.is_some());
+        finish_answer(&mut rig);
+        assert!(sent(&rig).is_empty(), "picker open");
+
+        let mut rig = suggest_rig();
+        agent(&mut rig, PiMsg::ExtensionUiRequest(ext_request(
+            "q",
+            "input",
+            serde_json::json!({"title": "Reply"}),
+        )));
+        agent(&mut rig, PiMsg::AgentStart);
+        agent(&mut rig, PiMsg::TextDelta("text".into()));
+        agent(&mut rig, done(StopReason::Stop, None));
+        // the turn end dismisses the prompt; the request still waits for a clean editor
+        let commands = sent(&rig);
+        assert!(
+            commands.iter().all(|c| !matches!(c, UiCommand::Suggest { .. }))
+                || rig.sim.model().input.is_empty(),
+            "{commands:?}"
+        );
+
+        let mut rig = suggest_rig();
+        rig.sim.model_mut().input.set_text("a draft");
+        finish_answer(&mut rig);
+        assert!(sent(&rig).is_empty(), "a draft is never overwritten");
+    }
+
+    // 7
+    #[test]
+    fn nothing_is_asked_while_messages_are_queued() {
+        let provider = Arc::new(
+            crate::providers::openai::OpenAIProvider::new("ftui-suggest-fixture")
+                .with_base_url("http://127.0.0.1:1/v1"),
+        );
+        let agent_obj = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent_obj,
+            Arc::new(asupersync::sync::Mutex::new(crate::session::Session::in_memory())),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        let turn = handle.prompt_controlled(String::from("start"), |_| {});
+        let control = turn.control();
+        std::mem::forget(turn);
+        let mut rig = suggest_rig();
+        rig.sim.model_mut().turn_control = Some(published_turn_control(control.clone()));
+        agent(&mut rig, PiMsg::AgentStart);
+        type_str(&mut rig.sim, "and then this");
+        press(&mut rig, KeyCode::Enter, Modifiers::empty());
+        assert_eq!(control.snapshot().pending_steering, 1);
+        agent(&mut rig, PiMsg::TextDelta("text".into()));
+        agent(&mut rig, done(StopReason::Stop, None));
+        assert!(
+            sent(&rig).iter().all(|c| !matches!(c, UiCommand::Suggest { .. })),
+            "a queued message means the next turn starts by itself"
+        );
+    }
+
+    // 11
+    #[test]
+    fn the_setting_off_turns_everything_off() {
+        let mut rig = suggest_rig_with(false, None);
+        finish_answer(&mut rig);
+        assert!(sent(&rig).is_empty());
+        let epoch = rig.control.epoch();
+        reply(&mut rig, epoch, SUGGEST_MODEL, Some("run the tests"));
+        assert_eq!(shown(&rig), None, "a stray reply is ignored too");
+        assert_eq!(prompt_row(&rig, 30).0.trim_end(), "❯");
+    }
+
+    // 4
+    #[test]
+    fn the_reply_shows_dim_after_the_prompt_mark_and_the_caret_stays_first() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "run the tests");
+        let (row, cursor, _) = prompt_row(&rig, 40);
+        assert!(row.starts_with("❯ run the tests"), "{row:?}");
+        assert_eq!(cursor.map(|c| c.0), Some(2), "the caret is on the first cell");
+        assert!(prompt_cell_is_dim(&rig, 40, 2));
+        assert!(prompt_cell_is_dim(&rig, 40, 8));
+        assert!(!prompt_cell_is_dim(&rig, 40, 0), "the prompt mark is not dim");
+        assert_eq!(rig.sim.model().input.text(), "", "it is not draft text");
+    }
+
+    // 4
+    #[test]
+    fn a_long_wide_or_non_latin_reply_is_cut_to_one_row() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, &"x".repeat(100));
+        let (row, cursor, below) = prompt_row(&rig, 20);
+        assert_eq!(row.matches('x').count(), 18, "{row:?}");
+        assert!(below.iter().all(|r| !r.contains('x')), "{below:?}");
+        assert_eq!(cursor.map(|c| c.0), Some(2));
+
+        for text in ["запусти тесты снова", "ok \u{1f600}\u{1f600}\u{1f600}\u{1f600} done", "日本語のテストを実行"] {
+            for width in [10, 11, 13, 14] {
+                let mut rig = suggest_rig();
+                show_suggestion(&mut rig, text);
+                let (row, cursor, below) = prompt_row(&rig, width);
+                assert!(!row.contains('\u{fffd}'), "{text:?} {width} {row:?}");
+                assert!(row.chars().count() <= usize::from(width), "{row:?}");
+                assert!(below.iter().all(|r| !r.contains("done") && !r.contains("снова")));
+                assert_eq!(cursor.map(|c| c.0), Some(2), "{text:?} {width}");
+            }
+        }
+    }
+
+    // 5
+    #[test]
+    fn tab_puts_the_suggestion_in_the_input_and_never_sends_it() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "запусти тесты 😀");
+        press(&mut rig, KeyCode::Tab, Modifiers::empty());
+        let model = rig.sim.model();
+        assert_eq!(model.input.text(), "запусти тесты 😀");
+        assert_eq!(model.input.cursor_byte(), model.input.text().len(), "caret at the end");
+        assert_eq!(shown(&rig), None, "the dim text is gone");
+        assert!(sent(&rig).is_empty(), "accepting sends nothing");
+        let (row, _, _) = prompt_row(&rig, 40);
+        assert!(row.starts_with("❯ запусти тесты"), "{row:?}");
+        assert!(!prompt_cell_is_dim(&rig, 40, 2), "it is real text now");
+        // Enter now sends it, as any typed draft
+        press(&mut rig, KeyCode::Enter, Modifiers::empty());
+        assert!(matches!(
+            sent(&rig).as_slice(),
+            [UiCommand::Prompt(text)] if text == "запусти тесты 😀"
+        ));
+    }
+
+    // 5
+    #[test]
+    fn tab_without_a_suggestion_is_as_before() {
+        let mut with = suggest_rig();
+        press(&mut with, KeyCode::Tab, Modifiers::empty());
+        let mut plain = suggest_rig_with(false, None);
+        press(&mut plain, KeyCode::Tab, Modifiers::empty());
+        assert_eq!(with.sim.model().input.text(), plain.sim.model().input.text());
+        let (_tx, model) = new_model();
+        let mut old = ProgramSimulator::new(model);
+        old.init();
+        old.inject_event(key(KeyCode::Tab, Modifiers::empty()));
+        assert_eq!(with.sim.model().input.text(), old.model().input.text());
+    }
+
+    // 5
+    #[test]
+    fn shift_tab_cycles_thinking_as_before_and_drops_the_suggestion() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "run the tests");
+        press(&mut rig, KeyCode::Tab, Modifiers::SHIFT);
+        assert!(matches!(sent(&rig).as_slice(), [UiCommand::CycleThinking]));
+        assert_eq!(rig.sim.model().input.text(), "");
+        assert_eq!(shown(&rig), None);
+    }
+
+    // 5
+    #[test]
+    fn a_rebound_tab_does_not_accept_but_the_new_key_does() {
+        let mut rig = suggest_rig();
+        let bindings = keybindings_from_json(r#"{"tab": ["f6"]}"#);
+        rig.sim.model_mut().keybindings = bindings;
+        show_suggestion(&mut rig, "run the tests");
+        press(&mut rig, KeyCode::Tab, Modifiers::empty());
+        assert_eq!(shown(&rig).as_deref(), Some("run the tests"), "plain Tab is not bound any more");
+        press(&mut rig, KeyCode::F(6), Modifiers::empty());
+        assert_eq!(rig.sim.model().input.text(), "run the tests");
+
+        // another action on Tab keeps its meaning
+        let mut rig = suggest_rig();
+        rig.sim.model_mut().keybindings = keybindings_from_json(r#"{"tab": [], "cycleThinkingLevel": ["tab"]}"#);
+        show_suggestion(&mut rig, "run the tests");
+        press(&mut rig, KeyCode::Tab, Modifiers::empty());
+        assert_eq!(rig.sim.model().input.text(), "");
+        assert!(matches!(sent(&rig).as_slice(), [UiCommand::CycleThinking]));
+    }
+
+    // 5
+    #[test]
+    fn tab_accepts_in_helix_normal_mode_and_leaves_insert_mode_with_the_caret_at_the_end() {
+        let mut rig = suggest_rig_with(true, Some("helix"));
+        show_suggestion(&mut rig, "run the tests");
+        press(&mut rig, KeyCode::Escape, Modifiers::empty());
+        assert_eq!(
+            rig.sim.model().helix.as_ref().unwrap().mode(),
+            helix::Mode::Normal
+        );
+        assert_eq!(shown(&rig).as_deref(), Some("run the tests"), "Esc keeps the suggestion");
+        press(&mut rig, KeyCode::Tab, Modifiers::empty());
+        let model = rig.sim.model();
+        assert_eq!(model.input.text(), "run the tests");
+        assert_eq!(model.input.cursor_byte(), "run the tests".len());
+        assert_eq!(model.helix.as_ref().unwrap().mode(), helix::Mode::Insert);
+        assert_eq!(model.input.selection_anchor_byte(), None);
+        // typing continues at the end
+        type_str(&mut rig.sim, "!");
+        assert_eq!(rig.sim.model().input.text(), "run the tests!");
+    }
+
+    // 6
+    #[test]
+    fn typing_pasting_history_commands_and_new_sessions_remove_the_suggestion() {
+        type Act = fn(&mut SuggestRig);
+        let acts: [(&str, Act); 9] = [
+            ("typing", |rig| type_str(&mut rig.sim, "a")),
+            ("paste", |rig| {
+                rig.sim.inject_event(Event::Paste(ftui::PasteEvent::new("pasted", true)));
+            }),
+            ("history", |rig| {
+                rig.sim.model_mut().record_history("earlier prompt");
+                press(rig, KeyCode::Up, Modifiers::empty());
+            }),
+            ("model cycle", |rig| press(rig, KeyCode::Char('p'), Modifiers::CTRL)),
+            ("shift-tab", |rig| press(rig, KeyCode::Tab, Modifiers::SHIFT)),
+            ("new turn", |rig| agent(rig, PiMsg::AgentStart)),
+            ("login", |rig| {
+                agent(rig, PiMsg::LoginPending {
+                    provider: Some("anthropic".into()),
+                    accepts_empty_input: false,
+                });
+            }),
+            ("extension prompt", |rig| {
+                agent(rig, PiMsg::ExtensionUiRequest(ext_request(
+                    "q",
+                    "input",
+                    serde_json::json!({"title": "Reply"}),
+                )));
+            }),
+            ("ask card", |rig| {
+                agent(rig, PiMsg::AskUiRequest(ask_request(
+                    "card",
+                    vec![question("Continue?", &["yes", "no"], false)],
+                )));
+            }),
+        ];
+        for (name, act) in acts {
+            let mut rig = suggest_rig();
+            let epoch = show_suggestion(&mut rig, "run the tests");
+            act(&mut rig);
+            assert_eq!(shown(&rig), None, "{name}");
+            assert!(!rig.control.is_current(epoch), "{name}: the request is cancelled");
+            assert_eq!(prompt_row(&rig, 40).0.contains("run the tests"), false, "{name}");
+        }
+    }
+
+    // 6
+    #[test]
+    fn a_new_or_other_session_removes_the_suggestion() {
+        for message in [
+            PiMsg::ConversationReset {
+                session_id: "s2".into(),
+                messages: Vec::new(),
+                usage: crate::model::Usage::default(),
+                status: None,
+            },
+        ] {
+            let mut rig = suggest_rig();
+            let epoch = show_suggestion(&mut rig, "run the tests");
+            agent(&mut rig, message);
+            assert_eq!(shown(&rig), None);
+            assert!(!rig.control.is_current(epoch));
+        }
+        // a reply for a session that is no longer displayed is dropped
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        agent(&mut rig, PiMsg::PromptSuggestion {
+            epoch,
+            owner_session_id: "other".into(),
+            model: SUGGEST_MODEL.into(),
+            text: Some("run the tests".into()),
+        });
+        assert_eq!(shown(&rig), None);
+    }
+
+    // 6
+    #[test]
+    fn typing_cancels_a_running_request_and_deleting_does_not_bring_it_back() {
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        assert!(rig.control.register(epoch, move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        type_str(&mut rig.sim, "x");
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "the driver request is stopped");
+        // the late reply is dropped
+        reply(&mut rig, epoch, SUGGEST_MODEL, Some("run the tests"));
+        assert_eq!(shown(&rig), None);
+        press(&mut rig, KeyCode::Backspace, Modifiers::empty());
+        assert_eq!(rig.sim.model().input.text(), "");
+        assert_eq!(shown(&rig), None, "an empty input again shows nothing");
+        assert!(sent(&rig).is_empty(), "and asks for nothing");
+        assert_eq!(prompt_row(&rig, 40).0.trim_end(), "❯");
+    }
+
+    // 6
+    #[test]
+    fn a_send_cancels_the_request_at_once() {
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        rig.control.register(epoch, move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        rig.sim.model_mut().input.set_text("do the next thing");
+        press(&mut rig, KeyCode::Enter, Modifiers::empty());
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(sent(&rig).as_slice(), [UiCommand::Prompt(_)]));
+    }
+
+    // 8
+    #[test]
+    fn no_reply_leaves_the_input_empty_without_any_message() {
+        for text in [None, Some("")] {
+            let mut rig = suggest_rig();
+            let before = rig.sim.model().transcript.len();
+            let epoch = ask_for_suggestion(&mut rig);
+            reply(&mut rig, epoch, SUGGEST_MODEL, text);
+            let model = rig.sim.model();
+            assert_eq!(shown(&rig), None);
+            assert!(model.error_banner.is_none());
+            assert_eq!(model.transcript.len(), before + 1, "only the answer itself");
+            assert!(sent(&rig).is_empty(), "no retry");
+            assert_eq!(prompt_row(&rig, 40).0.trim_end(), "❯");
+        }
+    }
+
+    // 9
+    #[test]
+    fn enter_on_an_empty_input_does_not_send_the_suggestion() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "run the tests");
+        press(&mut rig, KeyCode::Enter, Modifiers::empty());
+        assert!(sent(&rig).is_empty());
+        assert_eq!(rig.sim.model().input.text(), "");
+    }
+
+    // 3
+    #[test]
+    fn a_model_switch_drops_an_old_reply_and_the_next_request_is_new() {
+        let mut rig = suggest_rig();
+        let old = ask_for_suggestion(&mut rig);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        rig.control.register(old, move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        // the driver reports the new model after a switch
+        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+            model: "Haiku".into(),
+            model_id: "anthropic/claude-haiku-5".into(),
+            ..Default::default()
+        }));
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "the old request is stopped");
+        reply(&mut rig, old, SUGGEST_MODEL, Some("from the old model"));
+        assert_eq!(shown(&rig), None);
+        // a reply that names another model than the displayed one is dropped too
+        let mut rig = suggest_rig();
+        let epoch = ask_for_suggestion(&mut rig);
+        reply(&mut rig, epoch, "anthropic/claude-haiku-5", Some("from elsewhere"));
+        assert_eq!(shown(&rig), None);
+        // the next answer asks again, now for the new model
+        let mut rig = suggest_rig();
+        let first = ask_for_suggestion(&mut rig);
+        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+            model: "Haiku".into(),
+            model_id: "anthropic/claude-haiku-5".into(),
+            ..Default::default()
+        }));
+        let second = ask_for_suggestion(&mut rig);
+        assert!(second > first);
+        reply(&mut rig, second, "anthropic/claude-haiku-5", Some("from the new model"));
+        assert_eq!(shown(&rig).as_deref(), Some("from the new model"));
+    }
+
+    // 3
+    #[test]
+    fn a_provider_recovery_to_another_model_drops_the_suggestion() {
+        let mut rig = suggest_rig();
+        let epoch = show_suggestion(&mut rig, "run the tests");
+        agent(&mut rig, PiMsg::ProviderRecovery {
+            message: "falling back".into(),
+            model: Some(("anthropic".into(), "claude-haiku-5".into())),
+            discard_incomplete: false,
+        });
+        assert_eq!(shown(&rig), None);
+        assert!(!rig.control.is_current(epoch));
+    }
+
+    // 10
+    #[test]
+    fn a_suggestion_adds_nothing_to_the_transcript_or_history() {
+        let mut rig = suggest_rig();
+        finish_answer(&mut rig);
+        let entries = rig.sim.model().transcript.len();
+        let history = rig.sim.model().input_history.len();
+        let epoch = rig.control.epoch();
+        let _ = sent(&rig);
+        reply(&mut rig, epoch, SUGGEST_MODEL, Some("run the tests"));
+        press(&mut rig, KeyCode::Tab, Modifiers::empty());
+        assert_eq!(rig.sim.model().transcript.len(), entries);
+        assert_eq!(rig.sim.model().input_history.len(), history);
+    }
+
+    // 4 (remote UI)
+    #[test]
+    fn the_suggestion_is_not_part_of_the_draft_the_browser_sees() {
+        let mut rig = suggest_rig();
+        show_suggestion(&mut rig, "run the tests");
+        let model = rig.sim.model();
+        assert_eq!(model.displayed_editor().text(), "");
+        assert!(model.suggest_hides_web_input(), "the web mirror of the input row is hidden");
+    }
+
+    // 10, driver: the provider is the current one, with a small bounded request
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_driver_asks_the_current_models_provider_only() {
+        #[derive(Default)]
+        struct Probe {
+            name: &'static str,
+            calls: std::sync::atomic::AtomicUsize,
+            seen: Mutex<Vec<(Option<String>, String, crate::provider::StreamOptions)>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::provider::Provider for Probe {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn api(&self) -> &str {
+                "test"
+            }
+            fn model_id(&self) -> &str {
+                "m"
+            }
+            async fn stream(
+                &self,
+                context: &crate::provider::Context<'_>,
+                options: &crate::provider::StreamOptions,
+            ) -> crate::error::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = crate::error::Result<crate::model::StreamEvent>>
+                            + Send,
+                    >,
+                >,
+            > {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(context.tools.is_empty());
+                let crate::model::Message::User(user) = &context.messages[0] else {
+                    panic!("expected user input");
+                };
+                let crate::model::UserContent::Text(text) = &user.content else {
+                    panic!("expected text");
+                };
+                self.seen.lock().unwrap().push((
+                    context.system_prompt.as_ref().map(ToString::to_string),
+                    text.clone(),
+                    options.clone(),
+                ));
+                Ok(Box::pin(futures::stream::iter([Ok(
+                    crate::model::StreamEvent::Done {
+                        reason: StopReason::Stop,
+                        message: crate::model::AssistantMessage {
+                            content: vec![crate::model::ContentBlock::Text(
+                                crate::model::TextContent::new("\"run the tests\"\nbecause"),
+                            )],
+                            ..Default::default()
+                        },
+                    },
+                )])))
+            }
+        }
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(async {
+            let first = Arc::new(Probe { name: "first", ..Default::default() });
+            let second = Arc::new(Probe { name: "second", ..Default::default() });
+            let agent_obj = crate::agent::Agent::new(
+                first.clone(),
+                crate::tools::ToolRegistry::from_tools(Vec::new()),
+                crate::agent::AgentConfig {
+                    stream_options: crate::provider::StreamOptions {
+                        api_key: Some("session-key".into()),
+                        session_id: Some("main-session".into()),
+                        prompt_cache_key: Some("main-cache".into()),
+                        thinking_level: Some(crate::model::ThinkingLevel::High),
+                        max_tokens: Some(32_000),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let session = crate::session::Session::in_memory();
+            let owner = session.header.id.clone();
+            let session = crate::agent::AgentSession::new(
+                agent_obj,
+                Arc::new(asupersync::sync::Mutex::new(session)),
+                false,
+                crate::compaction::ResolvedCompactionSettings::default(),
+            );
+            let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+                session,
+                crate::sdk::EventListeners::default(),
+            );
+            let control: Arc<suggest::SuggestControl> = Arc::default();
+            let (tx, rx) = mpsc::channel();
+
+            async fn wait(rx: &mpsc::Receiver<PiMsg>) -> PiMsg {
+                asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    async {
+                        loop {
+                            if let Ok(message) = rx.try_recv() {
+                                break message;
+                            }
+                            asupersync::time::sleep(
+                                asupersync::time::wall_now(),
+                                Duration::from_millis(1),
+                            )
+                            .await;
+                        }
+                    },
+                )
+                .await
+                .expect("a reply arrives")
+            }
+
+            run_suggest_command(&handle, control.epoch(), owner.clone(), &control, &tx, &runtime_handle).await;
+            let PiMsg::PromptSuggestion { epoch, owner_session_id, model, text } = wait(&rx).await else {
+                panic!("expected a suggestion reply");
+            };
+            assert_eq!((epoch, owner_session_id.as_str(), model.as_str()), (0, owner.as_str(), "first/m"));
+            assert_eq!(text.as_deref(), Some("run the tests"), "cleaned: first line, no quotes");
+            assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            {
+                let seen = first.seen.lock().unwrap();
+                let (system, _prompt, options) = &seen[0];
+                assert_eq!(system.as_deref(), Some(suggest::SUGGEST_SYSTEM_PROMPT));
+                assert_eq!(options.api_key.as_deref(), Some("session-key"));
+                assert_eq!(options.max_tokens, Some(suggest::SUGGEST_MAX_TOKENS));
+                assert_eq!(options.thinking_level, Some(crate::model::ThinkingLevel::Off));
+                assert_eq!(options.session_id, None, "the main session's stream is not reused");
+                assert_eq!(options.prompt_cache_key, None);
+            }
+
+            // after a model switch the next request goes to the new provider
+            handle.session_mut().agent.set_provider(second.clone());
+            run_suggest_command(&handle, control.epoch(), owner.clone(), &control, &tx, &runtime_handle).await;
+            let PiMsg::PromptSuggestion { model, .. } = wait(&rx).await else {
+                panic!("expected a suggestion reply");
+            };
+            assert_eq!(model, "second/m");
+            assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "never the old one");
+            assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // a cancelled epoch and another session start no request
+            control.cancel();
+            run_suggest_command(&handle, 0, owner.clone(), &control, &tx, &runtime_handle).await;
+            run_suggest_command(&handle, control.epoch(), "other-session".into(), &control, &tx, &runtime_handle).await;
+            assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(rx.try_recv().is_err(), "a stale ask is silent");
+        });
+    }
+
     // ---- Helix `j` `f` in insert mode = Esc ----
 
     fn hx_mode_of(sim: &ProgramSimulator<PiFtuiModel>) -> helix::Mode {
@@ -41163,6 +42268,18 @@ mod tests {
         // the next Esc is the one that aborts, as before
         tap(&mut sim, KeyCode::Escape);
         assert!(!control.snapshot().accepting_input);
+    }
+
+    #[test]
+    fn typing_the_j_still_hides_a_suggestion_and_the_chord_asks_for_nothing() {
+        let mut rig = suggest_rig_with(true, Some("helix"));
+        show_suggestion(&mut rig, "run the tests");
+        type_str(&mut rig.sim, "j");
+        assert_eq!(shown(&rig), None);
+        type_str(&mut rig.sim, "f");
+        assert_eq!(rig.sim.model().input.text(), "");
+        assert_eq!(shown(&rig), None);
+        assert!(sent(&rig).is_empty());
     }
 }
 

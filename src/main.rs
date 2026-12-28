@@ -2996,6 +2996,7 @@ async fn run(
                 // the classic stack does, so it reads the same setting.
                 gh_path: config.gh_path.clone(),
                 editor_mode: config.editor_mode.clone(),
+                prompt_suggestions: config.prompt_suggestions_enabled(),
                 hide_thinking_block: config.hide_thinking_block.unwrap_or(false),
                 model_catalog,
                 start_in_plan_mode: cli.plan_mode,

@@ -15,7 +15,7 @@ use crate::model::{Message, ThinkingLevel, UserContent, UserMessage};
 use crate::provider::{Provider, StreamOptions};
 use crate::text_completion::{
     AuxiliaryPrivacy, MAX_INPUT_BYTES, MAX_TEXT_BYTES, OMITTED_INPUT, RequestStop, collect_text,
-    redact_inputs, with_timeout,
+    redact_inputs, with_timeout_and_abort,
 };
 
 /// System contract for side questions (omp btw-user.md semantics).
@@ -172,7 +172,7 @@ impl BtwClient {
         messages: &[Message],
         question: &str,
     ) -> Result<PreparedBtwRequest> {
-        self.prepare_projected(messages, question, |inputs| {
+        self.prepare_projected(BTW_SYSTEM_PROMPT, messages, question, |inputs| {
             redact_inputs(inputs, &self.privacy)
         })
     }
@@ -184,20 +184,65 @@ impl BtwClient {
         agent: &crate::agent::Agent,
         question: &str,
     ) -> Result<PreparedBtwRequest> {
-        let mut request = self.prepare_projected(agent.messages(), question, |inputs| {
-            agent.project_auxiliary_inputs(inputs, &self.privacy)
-        })?;
+        let mut request =
+            self.prepare_projected(BTW_SYSTEM_PROMPT, agent.messages(), question, |inputs| {
+                agent.project_auxiliary_inputs(inputs, &self.privacy)
+            })?;
         request.cost_budget = agent.cost_budget().cloned();
         Ok(request)
     }
 
+    /// A client for the session's live provider (next-message suggestions).
+    /// Provider and credential come from the running session, so the text
+    /// can only reach the model the user is using.
+    #[must_use]
+    pub fn for_live_provider(
+        provider: Arc<dyn Provider>,
+        options: StreamOptions,
+        secrets: Option<&crate::secrets::SecretsSettings>,
+    ) -> Self {
+        let mut client = Self::new(provider, options.api_key.clone()).with_secrets_settings(secrets);
+        client.options = options;
+        client
+    }
+
+    /// Same bounds and screening as `/btw`, with the caller's own system
+    /// contract and request line. The live vault protects bare secrets and
+    /// the session cost budget stays attached.
+    pub fn prepare_with_agent_as(
+        &self,
+        agent: &crate::agent::Agent,
+        system_prompt: &str,
+        request_line: &str,
+    ) -> Result<PreparedBtwRequest> {
+        let mut request =
+            self.prepare_projected(system_prompt, agent.messages(), request_line, |inputs| {
+                agent.project_auxiliary_inputs(inputs, &self.privacy)
+            })?;
+        request.cost_budget = agent.cost_budget().cloned();
+        Ok(request)
+    }
+
+    /// As [`Self::prepare_with_agent_as`], for a plain message list.
+    pub fn prepare_with_messages_as(
+        &self,
+        messages: &[Message],
+        system_prompt: &str,
+        request_line: &str,
+    ) -> Result<PreparedBtwRequest> {
+        self.prepare_projected(system_prompt, messages, request_line, |inputs| {
+            redact_inputs(inputs, &self.privacy)
+        })
+    }
+
     fn prepare_projected(
         &self,
+        system_prompt: &str,
         messages: &[Message],
         question: &str,
         screen: impl FnOnce(&[&str]) -> Result<Vec<String>>,
     ) -> Result<PreparedBtwRequest> {
-        let reserved_bytes = BTW_SYSTEM_PROMPT
+        let reserved_bytes = system_prompt
             .len()
             .checked_add(question.len())
             .filter(|bytes| *bytes <= MAX_INPUT_BYTES)
@@ -207,7 +252,7 @@ impl BtwClient {
                 )
             })?;
         let pieces = collect_context_pieces(messages, reserved_bytes);
-        let inputs: Vec<&str> = std::iter::once(BTW_SYSTEM_PROMPT)
+        let inputs: Vec<&str> = std::iter::once(system_prompt)
             .chain(pieces.iter().flat_map(ContextPiece::inputs))
             .chain(std::iter::once(question))
             .collect();
@@ -236,6 +281,16 @@ impl BtwClient {
     /// Execute a previously screened request without scanning its redaction
     /// markers again. Preparation is bound to this client's privacy policy.
     pub async fn ask_prepared(&self, request: PreparedBtwRequest) -> Result<String> {
+        self.ask_prepared_abortable(request, None).await
+    }
+
+    /// As [`Self::ask_prepared`], stopping at once when `abort` fires. The
+    /// provider stream is dropped on abort, which ends an extension's child.
+    pub async fn ask_prepared_abortable(
+        &self,
+        request: PreparedBtwRequest,
+        abort: Option<&crate::agent::AbortSignal>,
+    ) -> Result<String> {
         if !Arc::ptr_eq(&self.privacy, &request.privacy) {
             return Err(Error::validation(
                 "PI_AUXILIARY_POLICY_MISMATCH: side question was prepared by another client",
@@ -270,7 +325,7 @@ impl BtwClient {
             .into(),
             tools: Vec::new().into(),
         };
-        with_timeout(ANSWER_TIMEOUT, async {
+        with_timeout_and_abort(ANSWER_TIMEOUT, abort, async {
             let mut options = self.options.clone();
             if let Some(binding) = &self.credential_binding {
                 options.api_key = crate::models::resolve_model_key(
@@ -1434,5 +1489,264 @@ mod tests {
             .block_on(owner.with_current(client.ask("", "why?")))
             .unwrap_err();
         assert!(error.to_string().contains("PI_AUXILIARY_TIME_DENIED"));
+    }
+
+    // ---- next-message suggestions: the same client with its own contract ----
+
+    const SUGGEST_SYS: &str = "SUGGEST-CONTRACT";
+    const SUGGEST_REQ: &str = "Write the next message.";
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct HangingStream(DropFlag);
+
+    impl futures::Stream for HangingStream {
+        type Item = Result<crate::model::StreamEvent>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[derive(Default)]
+    struct SuggestProbe {
+        calls: std::sync::atomic::AtomicUsize,
+        hang: bool,
+        stream_dropped: Arc<std::sync::atomic::AtomicBool>,
+        seen: std::sync::Mutex<Vec<(Option<String>, String, StreamOptions)>>,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl Provider for SuggestProbe {
+        fn name(&self) -> &str {
+            "suggest-probe"
+        }
+
+        fn api(&self) -> &str {
+            "suggest-probe"
+        }
+
+        fn model_id(&self) -> &str {
+            "suggest-probe-model"
+        }
+
+        async fn stream(
+            &self,
+            context: &crate::provider::Context<'_>,
+            options: &StreamOptions,
+        ) -> Result<
+            std::pin::Pin<
+                Box<dyn futures::Stream<Item = Result<crate::model::StreamEvent>> + Send>,
+            >,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(context.tools.is_empty(), "a suggestion never offers tools");
+            let Message::User(user) = &context.messages[0] else {
+                panic!("expected user input");
+            };
+            let UserContent::Text(text) = &user.content else {
+                panic!("expected text input");
+            };
+            self.seen.lock().unwrap().push((
+                context.system_prompt.as_ref().map(ToString::to_string),
+                text.clone(),
+                options.clone(),
+            ));
+            if self.hang {
+                return Ok(Box::pin(HangingStream(DropFlag(Arc::clone(
+                    &self.stream_dropped,
+                )))));
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(
+                crate::model::StreamEvent::Done {
+                    reason: crate::model::StopReason::Stop,
+                    message: crate::model::AssistantMessage {
+                        content: vec![crate::model::ContentBlock::Text(
+                            crate::model::TextContent::new("run the tests"),
+                        )],
+                        ..Default::default()
+                    },
+                },
+            )])))
+        }
+    }
+
+    fn live_options() -> StreamOptions {
+        StreamOptions {
+            api_key: Some("live-key".to_string()),
+            max_tokens: Some(64),
+            thinking_level: Some(ThinkingLevel::Off),
+            ..Default::default()
+        }
+    }
+
+    fn many_messages() -> Vec<Message> {
+        (0..40)
+            .map(|n| {
+                Message::User(UserMessage {
+                    content: UserContent::Text(format!("message number {n} {}", "y".repeat(500))),
+                    timestamp: 0,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn suggestion_request_is_bounded_toolless_and_uses_the_given_contract() {
+        asupersync::test_utils::run_test(|| async {
+            let probe = Arc::new(SuggestProbe::default());
+            let client = BtwClient::for_live_provider(probe.clone(), live_options(), None);
+            let prepared = client
+                .prepare_with_messages_as(&many_messages(), SUGGEST_SYS, SUGGEST_REQ)
+                .unwrap();
+            assert_eq!(client.ask_prepared(prepared).await.unwrap(), "run the tests");
+            assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let seen = probe.seen.lock().unwrap();
+            let (system, prompt, options) = &seen[0];
+            assert_eq!(system.as_deref(), Some(SUGGEST_SYS));
+            assert!(prompt.ends_with(SUGGEST_REQ), "{prompt}");
+            assert!(prompt.len() <= CONTEXT_BUDGET_CHARS + 256, "{} bytes", prompt.len());
+            assert!(prompt.contains("message number 39"), "the newest text is kept");
+            assert!(!prompt.contains("message number 0 "), "the oldest text is dropped");
+            assert_eq!(options.api_key.as_deref(), Some("live-key"));
+            assert_eq!(options.max_tokens, Some(64));
+            assert_eq!(options.thinking_level, Some(ThinkingLevel::Off));
+        });
+    }
+
+    #[test]
+    fn suggestion_in_block_mode_is_refused_before_the_provider() {
+        let probe = Arc::new(SuggestProbe::default());
+        let client = BtwClient::for_live_provider(
+            probe.clone(),
+            live_options(),
+            Some(&crate::secrets::SecretsSettings {
+                mode: Some("block".to_string()),
+                extra_patterns: Some(vec![r"ACME-\d{6}".to_string()]),
+            }),
+        );
+        let messages = [Message::User(UserMessage {
+            content: UserContent::Text("the code is ACME-123456".into()),
+            timestamp: 0,
+        })];
+        assert!(
+            client
+                .prepare_with_messages_as(&messages, SUGGEST_SYS, SUGGEST_REQ)
+                .is_err()
+        );
+        assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn suggestion_in_obfuscate_mode_hides_a_configured_secret() {
+        asupersync::test_utils::run_test(|| async {
+            let probe = Arc::new(SuggestProbe::default());
+            let client = BtwClient::for_live_provider(
+                probe.clone(),
+                live_options(),
+                Some(&crate::secrets::SecretsSettings {
+                    mode: Some("obfuscate".to_string()),
+                    extra_patterns: Some(vec![r"ACME-\d{6}".to_string()]),
+                }),
+            );
+            let messages = [Message::User(UserMessage {
+                content: UserContent::Text("the code is ACME-123456".into()),
+                timestamp: 0,
+            })];
+            let prepared = client
+                .prepare_with_messages_as(&messages, SUGGEST_SYS, SUGGEST_REQ)
+                .unwrap();
+            client.ask_prepared(prepared).await.unwrap();
+            let seen = probe.seen.lock().unwrap();
+            assert!(!seen[0].1.contains("ACME-123456"), "{}", seen[0].1);
+        });
+    }
+
+    #[test]
+    fn suggestion_honours_an_exhausted_cost_budget() {
+        asupersync::test_utils::run_test(|| async {
+            let probe = Arc::new(SuggestProbe::default());
+            let budget = crate::cost::CostBudget::new(None, Some(1.0), 0.0).unwrap();
+            budget.record(1.0).unwrap();
+            let mut agent = crate::agent::Agent::new(
+                probe.clone(),
+                crate::tools::ToolRegistry::from_tools(Vec::new()),
+                crate::agent::AgentConfig::default(),
+            );
+            agent.set_cost_budget(Some(budget));
+            let client = BtwClient::for_live_provider(agent.provider(), live_options(), None);
+            let prepared = client
+                .prepare_with_agent_as(&agent, SUGGEST_SYS, SUGGEST_REQ)
+                .unwrap();
+            assert!(matches!(
+                client.ask_prepared(prepared).await,
+                Err(Error::CostCap { .. })
+            ));
+            assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn an_abort_before_the_start_never_reaches_the_provider() {
+        asupersync::test_utils::run_test(|| async {
+            let probe = Arc::new(SuggestProbe::default());
+            let client = BtwClient::for_live_provider(probe.clone(), live_options(), None);
+            let prepared = client
+                .prepare_with_messages_as(&[], SUGGEST_SYS, SUGGEST_REQ)
+                .unwrap();
+            let (handle, signal) = crate::agent::AbortHandle::new();
+            handle.abort();
+            let error = client
+                .ask_prepared_abortable(prepared, Some(&signal))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("PI_AUXILIARY_CANCELLED"), "{error}");
+            assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn an_abort_during_the_stream_drops_it_at_once() {
+        asupersync::test_utils::run_test(|| async {
+            let probe = Arc::new(SuggestProbe {
+                hang: true,
+                ..Default::default()
+            });
+            let client = BtwClient::for_live_provider(probe.clone(), live_options(), None);
+            let prepared = client
+                .prepare_with_messages_as(&[], SUGGEST_SYS, SUGGEST_REQ)
+                .unwrap();
+            let (handle, signal) = crate::agent::AbortHandle::new();
+            let started = std::time::Instant::now();
+            let (result, ()) = futures::future::join(
+                client.ask_prepared_abortable(prepared, Some(&signal)),
+                async {
+                    asupersync::time::sleep(
+                        asupersync::time::wall_now(),
+                        std::time::Duration::from_millis(100),
+                    )
+                    .await;
+                    handle.abort();
+                },
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("PI_AUXILIARY_CANCELLED"), "{error}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert!(
+                probe.stream_dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "the provider stream is dropped on abort"
+            );
+        });
     }
 }

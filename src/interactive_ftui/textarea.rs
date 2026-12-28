@@ -700,6 +700,13 @@ impl TextArea {
         self
     }
 
+    /// Replace the placeholder in place; empty shows none.
+    pub fn set_placeholder(&mut self, text: &str) {
+        if self.placeholder != text {
+            self.placeholder = text.to_owned();
+        }
+    }
+
     /// Set focused state (builder).
     #[must_use]
     pub fn with_focus(mut self, focused: bool) -> Self {
