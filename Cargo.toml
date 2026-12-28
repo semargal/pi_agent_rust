@@ -774,6 +774,10 @@ field_reassign_with_default = "allow"
 # "pi_agent_rust patch" in vendor/rquickjs-sys/quickjs/quickjs.c; the vendored
 # copy keeps only the files its build script compiles.
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
+# ftui-runtime 0.11.0 with one fix in src/terminal_writer.rs: the stock crate
+# hides and shows the cursor on every repaint, so it flickers. The vendored copy
+# keeps it visible and steady. RPI_STEADY_CURSOR=0 skips the shape part.
+ftui-runtime = { path = "vendor/ftui-runtime" }
 
 # ---------------------------------------------------------------------------
 # Local development with sibling crates
