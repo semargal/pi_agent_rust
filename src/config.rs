@@ -61,6 +61,11 @@ pub struct Config {
     /// Env override: `PI_NO_MOUSE_CAPTURE=1`.
     #[serde(alias = "disableMouseCapture", alias = "noMouseCapture")]
     pub disable_mouse_capture: Option<bool>,
+    /// Input-line editing mode. `"helix"` turns on Helix-style modal keys;
+    /// absent or `"default"` keeps the usual keys. Any other value is
+    /// reported at startup and ignored.
+    #[serde(alias = "editorMode")]
+    pub editor_mode: Option<String>,
 
     // Model Configuration
     #[serde(alias = "defaultProvider")]
@@ -1161,6 +1166,7 @@ impl Config {
             hide_thinking_block: other.hide_thinking_block.or(base.hide_thinking_block),
             show_hardware_cursor: other.show_hardware_cursor.or(base.show_hardware_cursor),
             disable_mouse_capture: other.disable_mouse_capture.or(base.disable_mouse_capture),
+            editor_mode: other.editor_mode.or(base.editor_mode),
 
             // Model Configuration
             default_provider: other.default_provider.or(base.default_provider),
@@ -3128,6 +3134,28 @@ fn sync_settings_parent_dir(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_mode_reads_both_spellings_and_merges_like_other_settings() {
+        let camel: Config = serde_json::from_str(r#"{"editorMode":"helix"}"#).expect("camel");
+        let snake: Config = serde_json::from_str(r#"{"editor_mode":"default"}"#).expect("snake");
+        assert_eq!(camel.editor_mode.as_deref(), Some("helix"));
+        assert_eq!(Config::default().editor_mode, None);
+        // the later (project) value wins; an absent one keeps the inherited value
+        assert_eq!(
+            Config::merge(camel.clone(), snake).editor_mode.as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            Config::merge(camel, Config::default()).editor_mode.as_deref(),
+            Some("helix")
+        );
+        // an unknown value does not stop the other settings from loading
+        let odd: Config =
+            serde_json::from_str(r#"{"editorMode":"emacs","theme":"x"}"#).expect("odd");
+        assert_eq!(odd.editor_mode.as_deref(), Some("emacs"));
+        assert_eq!(odd.theme.as_deref(), Some("x"));
+    }
+
     use super::{
         BranchSummarySettings, CompactionSettings, Config, ExtensionPolicyConfig,
         ExtensionRiskConfig, ImageSettings, MarkdownSpacing, RepairPolicyConfig, RetrySettings,

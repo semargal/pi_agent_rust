@@ -2995,6 +2995,7 @@ async fn run(
                 // `/share` on this stack (bd-ydz1t.1) runs the same gh flow
                 // the classic stack does, so it reads the same setting.
                 gh_path: config.gh_path.clone(),
+                editor_mode: config.editor_mode.clone(),
                 hide_thinking_block: config.hide_thinking_block.unwrap_or(false),
                 model_catalog,
                 start_in_plan_mode: cli.plan_mode,

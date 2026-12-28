@@ -70,6 +70,7 @@ use std::collections::{HashMap, VecDeque};
 mod browser;
 mod console_input;
 mod goal_control;
+mod helix;
 mod info_commands;
 mod queued_compaction;
 pub mod session_pins;
@@ -1791,6 +1792,22 @@ enum PickerKind {
     Copy,
 }
 
+/// The terminal cursor shape: a steady bar types, a steady block commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorShape {
+    Bar,
+    Block,
+}
+
+impl CursorShape {
+    const fn escape(self) -> &'static str {
+        match self {
+            Self::Bar => "\x1b[6 q",
+            Self::Block => "\x1b[2 q",
+        }
+    }
+}
+
 /// What double-Esc on an idle, empty editor does (`doubleEscapeAction`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoubleEscapeAction {
@@ -2623,6 +2640,22 @@ pub struct PiFtuiModel {
     double_escape_action: DoubleEscapeAction,
     /// When Esc last hit an idle, empty editor (the first of a double-Esc).
     last_idle_escape: Option<Instant>,
+    /// Helix-style modal editing of the input line; `None` keeps today's keys.
+    helix: Option<helix::Helix>,
+    /// A startup warning to show again if the first conversation reset
+    /// clears the transcript.
+    startup_warning: Option<String>,
+    /// The draft generation the Helix undo steps belong to.
+    helix_generation: u64,
+    /// The cursor shape last sent to the terminal (the writer sets the bar).
+    cursor_shape: CursorShape,
+    /// A frame may have reset the shape after our last write.
+    cursor_shape_stale: Cell<bool>,
+    /// Whether the last frame showed the cursor.
+    cursor_shown: Cell<bool>,
+    /// Shape escapes written, for tests.
+    #[cfg(test)]
+    shape_writes: Vec<&'static str>,
     /// Prompts sent this session, oldest first (up/down recall; `/history`).
     input_history: Vec<String>,
     /// Which history entry the editor shows while recalling; `None` when
@@ -3094,6 +3127,14 @@ impl PiFtuiModel {
             show_thinking: false,
             double_escape_action: DoubleEscapeAction::Rewind,
             last_idle_escape: None,
+            helix: None,
+            startup_warning: None,
+            helix_generation: 0,
+            cursor_shape: CursorShape::Bar,
+            cursor_shape_stale: Cell::new(false),
+            cursor_shown: Cell::new(false),
+            #[cfg(test)]
+            shape_writes: Vec::new(),
             input_history: Vec::new(),
             history_cursor: None,
             history_draft: String::new(),
@@ -3332,6 +3373,21 @@ impl PiFtuiModel {
     #[must_use]
     pub const fn with_thinking_visible(mut self, visible: bool) -> Self {
         self.show_thinking = visible;
+        self
+    }
+
+    /// Apply the `editor_mode` setting. An unknown value is reported in the
+    /// conversation and leaves the normal keys on.
+    #[must_use]
+    pub fn with_editor_mode(mut self, setting: Option<&str>) -> Self {
+        match helix::parse_setting(setting) {
+            Ok(true) => self.helix = Some(helix::Helix::new(helix::Mode::Insert)),
+            Ok(false) => {}
+            Err(warning) => {
+                self.push_entry(EntryRole::Error, warning.clone());
+                self.startup_warning = Some(warning);
+            }
+        }
         self
     }
 
@@ -8038,6 +8094,12 @@ impl PiFtuiModel {
                 {
                     return Cmd::none();
                 }
+                // Helix keys come before the catalog: in normal mode a plain
+                // letter is a command, never text. Chords, arrows and Enter
+                // are not Helix keys and go on as before.
+                if self.helix_key(key) {
+                    return Cmd::none();
+                }
                 let pick = |wanted: AppAction| actions.contains(&wanted).then_some(wanted);
                 // Suspend wins over everything (vim semantics): ctrl+z is
                 // unambiguous, and backgrounding must work mid-edit too.
@@ -8261,6 +8323,9 @@ impl PiFtuiModel {
                             self.submit_ext_answer();
                         } else {
                             self.submit_input();
+                            if let Some(hx) = self.helix.as_mut() {
+                                hx.to_insert();
+                            }
                             if self.pending_quit {
                                 return Cmd::quit();
                             }
@@ -8643,6 +8708,138 @@ impl PiFtuiModel {
             }
         }
         Cmd::none()
+    }
+
+    /// The terminal was handed back and re-acquired: its shape is the
+    /// writer's bar again, whatever we sent before.
+    fn terminal_reacquired(&mut self) {
+        self.cursor_shape = CursorShape::Bar;
+        self.cursor_shape_stale.set(true);
+    }
+
+    /// Helix owns the input line only for ordinary prompt typing. Ask cards,
+    /// extension prompts and credential fields keep plain typing, so a secret
+    /// never reaches the Helix register.
+    fn helix_owns_input(&self) -> bool {
+        self.helix.is_some()
+            && self.input_active()
+            && self.active_ask.is_none()
+            && self.active_ext.is_none()
+            && self.login_pending.is_none()
+    }
+
+    /// Run a plain key through the Helix core. True when it consumed the key.
+    fn helix_key(&mut self, key: &ftui::KeyEvent) -> bool {
+        if !self.helix_owns_input() {
+            return false;
+        }
+        let k = match key.code {
+            KeyCode::Escape if key.modifiers.is_empty() => helix::Key::Esc,
+            KeyCode::Char(c) if key.modifiers.difference(Modifiers::SHIFT).is_empty() => {
+                helix::Key::Char(c)
+            }
+            _ => return false,
+        };
+        let generation = self.input.replacement_generation();
+        let text = self.input.text();
+        let view = helix::View {
+            text: &text,
+            caret: self.input.cursor_byte(),
+            anchor: self.input.selection_anchor_byte(),
+        };
+        let Some(hx) = self.helix.as_mut() else {
+            return false;
+        };
+        // A replaced draft (history, send, editor) has its own undo story.
+        if generation != self.helix_generation {
+            hx.clear_history();
+            self.helix_generation = generation;
+        }
+        let out = hx.key(k, view);
+        if !out.handled {
+            return false;
+        }
+        if let Some(edit) = out.edit {
+            self.input.replace_range(edit.range, &edit.text);
+        }
+        let (caret, anchor) = hx.editor_state(&self.input.text());
+        self.input.set_caret_bytes(caret, anchor);
+        if hx.mode() == helix::Mode::Insert {
+            self.maybe_trigger_autocomplete();
+        } else {
+            self.autocomplete.close();
+        }
+        true
+    }
+
+    /// NOR, INS or SEL for the status row; `None` when the mode is off.
+    fn editor_mode_label(&self) -> Option<&'static str> {
+        let hx = self.helix.as_ref()?;
+        Some(match hx.mode() {
+            helix::Mode::Normal if self.helix_owns_input() => "NOR",
+            helix::Mode::Select if self.helix_owns_input() => "SEL",
+            _ => "INS",
+        })
+    }
+
+    fn steady_cursor_enabled() -> bool {
+        std::env::var_os("RPI_STEADY_CURSOR").is_none_or(|value| value != "0")
+    }
+
+    /// Block while Helix commands, bar while text is typed.
+    fn desired_cursor_shape(&self) -> CursorShape {
+        match &self.helix {
+            Some(hx) if self.helix_owns_input() && hx.mode() != helix::Mode::Insert => {
+                CursorShape::Block
+            }
+            _ => CursorShape::Bar,
+        }
+    }
+
+    fn write_cursor_shape(&mut self, shape: CursorShape) {
+        self.cursor_shape = shape;
+        #[cfg(test)]
+        self.shape_writes.push(shape.escape());
+        #[cfg(not(test))]
+        {
+            use std::io::Write as _;
+            // The loop thread paints too, so this cannot land inside a frame.
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(shape.escape().as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    /// The writer sets the bar whenever it shows the cursor again; put the
+    /// block back at the start of the next update, after that frame.
+    fn flush_stale_cursor_shape(&mut self) {
+        if self.helix.is_some()
+            && Self::steady_cursor_enabled()
+            && !self.suspending
+            && self.cursor_shape_stale.take()
+            && self.desired_cursor_shape() == CursorShape::Block
+        {
+            self.write_cursor_shape(CursorShape::Block);
+        }
+    }
+
+    /// Send the shape on a mode change only, never per frame. While a frame
+    /// may still reset it, ask for one more update to repair it.
+    fn sync_cursor_shape(&mut self, cmd: Cmd<PiFtuiMsg>) -> Cmd<PiFtuiMsg> {
+        if self.helix.is_none() || !Self::steady_cursor_enabled() || self.suspending {
+            return cmd;
+        }
+        let want = self.desired_cursor_shape();
+        if want != self.cursor_shape {
+            self.write_cursor_shape(want);
+        }
+        if want == CursorShape::Block
+            && (self.cursor_shape_stale.get() || !self.cursor_shown.get())
+            && !self.heartbeat_needed()
+        {
+            return Cmd::batch(vec![cmd, Cmd::tick(SPINNER_INTERVAL)]);
+        }
+        cmd
     }
 
     /// Editor accepts input while the agent is idle (matching
@@ -9673,6 +9870,7 @@ impl Model for PiFtuiModel {
 
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let probe = self.watchdog.start();
+        self.flush_stale_cursor_shape();
         if matches!(&msg, PiFtuiMsg::Term(Event::Key(key)) if key.kind == ftui::KeyEventKind::Press)
         {
             self.program_status.resting = TerminalStatus::Idle;
@@ -9748,6 +9946,7 @@ impl Model for PiFtuiModel {
             } => {
                 // The external editor has returned terminal ownership.
                 self.suspending = false;
+                self.terminal_reacquired();
                 self.program_resume.regained_terminal();
                 let cmd = self.handle_term(&Event::Resize { width, height });
                 match text {
@@ -9792,12 +9991,14 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Resumed => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.terminal_reacquired();
                 self.program_resume.regained_terminal();
                 Cmd::none()
             }
             PiFtuiMsg::SuspendFinished(result) => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.terminal_reacquired();
                 self.program_resume.regained_terminal();
                 match result {
                     Ok((width, height)) => self.handle_term(&Event::Resize { width, height }),
@@ -9834,9 +10035,16 @@ impl Model for PiFtuiModel {
         {
             cmd = Cmd::batch(vec![cmd, self.arm_heartbeat()]);
         }
+        if self.displayed_session_id.is_some()
+            && let Some(warning) = self.startup_warning.take()
+            && !self.transcript.iter().any(|entry| entry.text == warning)
+        {
+            self.push_entry(EntryRole::Error, warning);
+        }
         if !self.suspending {
             self.refresh_program_status();
         }
+        cmd = self.sync_cursor_shape(cmd);
         self.watchdog.finish(phase, probe);
         cmd
     }
@@ -9856,6 +10064,12 @@ impl Model for PiFtuiModel {
             self.transcript_drag.borrow_mut().clear();
         }
         self.rendered_frame_height.set(frame.height());
+        // The writer sets the bar again each time it shows the cursor.
+        let shown = frame.cursor_position.is_some();
+        if shown && !self.cursor_shown.get() {
+            self.cursor_shape_stale.set(true);
+        }
+        self.cursor_shown.set(shown);
         // A frame may skip the editor or display its retained draft behind
         // another owner. Neither leaves an interactive hit area behind.
         if !self.editor_mouse_active() {
@@ -10241,7 +10455,12 @@ impl PiFtuiModel {
                         )]
                     }
                 } else {
-                    render_compact_status(snapshot, width, &self.palette)
+                    render_compact_status(
+                        snapshot,
+                        width,
+                        &self.palette,
+                        self.editor_mode_label(),
+                    )
                 }
             });
         if scope.is_some_and(|scope| {
@@ -13960,6 +14179,7 @@ fn render_compact_status(
     snapshot: &crate::interactive::FtuiStatusSnapshot,
     width: usize,
     palette: &FtuiPalette,
+    editor_mode: Option<&str>,
 ) -> Vec<ftui::text::Span<'static>> {
     use ftui::text::wrap::truncate_with_ellipsis;
 
@@ -14036,6 +14256,10 @@ fn render_compact_status(
     };
     let size_shown = size.is_some();
     push(context, ftui::Style::new().fg(color), size);
+    // Only if it fits: the label never pushes a later segment out of order.
+    if let Some(label) = editor_mode {
+        push(label.to_string(), ftui::Style::new().bold().fg(palette.accent), None);
+    }
     if !snapshot.mode.eq_ignore_ascii_case("act") {
         push(
             sanitize(&snapshot.mode).to_uppercase(),
@@ -15410,6 +15634,8 @@ pub struct FtuiSettings {
     /// The `ghPath` setting, for `/share`. Empty or `None` means `gh` from
     /// `PATH`; the e2e scenarios point it at a mock.
     pub gh_path: Option<String>,
+    /// The `editor_mode` setting, as written; `run` parses and warns.
+    pub editor_mode: Option<String>,
     /// Honour `disableMouseCapture` / `--no-mouse-capture` /
     /// `PI_NO_MOUSE_CAPTURE`, which the classic frontend already respects.
     /// With capture on, the terminal routes mouse events to the app and
@@ -15546,6 +15772,7 @@ pub fn run(
         web_remote_mode,
         markdown_spacing,
         gh_path,
+        editor_mode,
         disable_mouse_capture,
         subagent_role_selection,
         cycle_models,
@@ -16676,6 +16903,7 @@ pub fn run(
         );
     }
 
+    let helix_on = helix::parse_setting(editor_mode.as_deref()) == Ok(true);
     let mut model = PiFtuiModel::new(agent_rx)
         .with_browser(browser_ui)
         .with_keybindings(keybindings_result.bindings)
@@ -16697,6 +16925,7 @@ pub fn run(
         .with_markdown_spacing(markdown_spacing)
         .with_thinking_visible(!hide_thinking_block)
         .with_double_escape_action(double_escape_action)
+        .with_editor_mode(editor_mode.as_deref())
         .with_autocomplete(autocomplete)
         .with_file_argument_context(file_arguments)
         .with_ext_reply_channel(ext_reply_tx);
@@ -16753,6 +16982,13 @@ pub fn run(
         |app| app.run(),
     );
     drop(log_guard);
+    // Leave the bar the writer always left behind, not a Helix block.
+    if helix_on && PiFtuiModel::steady_cursor_enabled() {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(CursorShape::Bar.escape().as_bytes());
+        let _ = out.flush();
+    }
     drop(web_server);
     // Close the listener and revoke browser access before waiting for the
     // ordinary SDK persistence/resource shutdown to finish.
@@ -20572,7 +20808,7 @@ mod tests {
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
         for width in 0..=100 {
-            let spans = render_compact_status(&snapshot, width, &FtuiPalette::default());
+            let spans = render_compact_status(&snapshot, width, &FtuiPalette::default(), None);
             assert!(spans.iter().map(ftui::text::Span::width).sum::<usize>() <= width);
             if width >= 24 {
                 assert!(spans.iter().any(|span| span.as_str() == "CTX ███░░ 65%"));
@@ -39929,6 +40165,351 @@ mod tests {
         assert!(message.ends_with(&format!("Available: {levels}")), "{message}");
     }
 
+    // ---- Helix editing mode (`editor_mode: "helix"`) ----
+
+    fn helix_sim() -> ProgramSimulator<PiFtuiModel> {
+        let (_tx, rx) = mpsc::channel();
+        let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx).with_editor_mode(Some("helix")));
+        sim.init();
+        sim
+    }
+
+    fn tap(sim: &mut ProgramSimulator<PiFtuiModel>, code: KeyCode) {
+        sim.inject_event(key(code, Modifiers::empty()));
+    }
+
+    fn hx_mode(sim: &ProgramSimulator<PiFtuiModel>) -> helix::Mode {
+        sim.model().helix.as_ref().expect("helix on").mode()
+    }
+
+    /// A model whose turn is running, as in the steering test.
+    fn working_helix_sim() -> (
+        ProgramSimulator<PiFtuiModel>,
+        crate::session_control::SessionControlHandle,
+    ) {
+        let provider = Arc::new(
+            crate::providers::openai::OpenAIProvider::new("ftui-helix-fixture")
+                .with_base_url("http://127.0.0.1:1/v1"),
+        );
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(crate::session::Session::in_memory())),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        let turn = handle.prompt_controlled(String::from("start"), |_| {});
+        let control = turn.control();
+        // The lane stays live only while the turn is held.
+        std::mem::forget(turn);
+        let slot = published_turn_control(control.clone());
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, _submit_rx) = mpsc::channel::<UiCommand>();
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_turn_control(slot)
+            .with_editor_mode(Some("helix"));
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        (sim, control)
+    }
+
+    // 14
+    #[test]
+    fn without_the_setting_every_key_works_as_before() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        assert!(sim.model().helix.is_none());
+        type_str(&mut sim, "wdp hjkl");
+        assert_eq!(sim.model().input.text(), "wdp hjkl");
+        // Esc with text does nothing and nothing eats the next letter.
+        tap(&mut sim, KeyCode::Escape);
+        type_str(&mut sim, "x");
+        assert_eq!(sim.model().input.text(), "wdp hjklx");
+        sim.inject_event(key(KeyCode::Char('a'), Modifiers::CTRL));
+        sim.inject_event(key(KeyCode::Char('k'), Modifiers::CTRL));
+        assert_eq!(sim.model().input.text(), "");
+        assert!(sim.model().editor_mode_label().is_none());
+        assert!(sim.model().shape_writes.is_empty(), "the cursor shape is untouched");
+        let shown = buffer_text(sim.capture_frame(80, 10), 80, 10);
+        assert!(!shown.contains("NOR") && !shown.contains("INS"), "{shown}");
+    }
+
+    // 15
+    #[test]
+    fn the_setting_starts_in_insert_mode_and_a_wrong_value_warns() {
+        let mut sim = helix_sim();
+        assert_eq!(hx_mode(&sim), helix::Mode::Insert);
+        type_str(&mut sim, "word");
+        assert_eq!(sim.model().input.text(), "word");
+
+        for (value, warns) in [("default", false), ("vim", true)] {
+            let (_tx, rx) = mpsc::channel();
+            let model = PiFtuiModel::new(rx).with_editor_mode(Some(value));
+            assert!(model.helix.is_none());
+            let warned = model
+                .transcript
+                .iter()
+                .any(|entry| entry.role == EntryRole::Error && entry.text.contains(value));
+            assert_eq!(warned, warns, "{value}");
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            // the startup conversation reset clears the transcript; the
+            // warning must outlive it
+            sim.send(PiFtuiMsg::Agent(PiMsg::ConversationReset {
+                session_id: String::from("s1"),
+                messages: Vec::new(),
+                usage: crate::model::Usage::default(),
+                status: None,
+            }));
+            let warned = sim
+                .model()
+                .transcript
+                .iter()
+                .any(|entry| entry.role == EntryRole::Error && entry.text.contains(value));
+            assert_eq!(warned, warns, "{value} after the reset");
+            type_str(&mut sim, "wd");
+            assert_eq!(sim.model().input.text(), "wd", "normal keys stay on");
+        }
+    }
+
+    // 16
+    #[test]
+    fn while_working_the_first_escape_goes_to_normal_and_only_the_second_aborts() {
+        let (mut sim, control) = working_helix_sim();
+        type_str(&mut sim, "draft");
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+        assert!(control.snapshot().accepting_input, "the first Esc must not abort");
+        assert!(sim.model().transcript.iter().all(|entry| entry.text != "Aborting..."));
+        // a half command: Esc clears it and still does not abort
+        type_str(&mut sim, "3");
+        tap(&mut sim, KeyCode::Escape);
+        assert!(control.snapshot().accepting_input);
+        tap(&mut sim, KeyCode::Escape);
+        assert!(!control.snapshot().accepting_input, "Esc in normal mode aborts");
+        assert!(sim.model().transcript.iter().any(|entry| entry.text == "Aborting..."));
+    }
+
+    #[test]
+    fn idle_escape_in_normal_mode_keeps_the_idle_behaviour() {
+        let mut sim = helix_sim();
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+        assert!(sim.model().last_idle_escape.is_none(), "insert -> normal is not an idle Esc");
+        tap(&mut sim, KeyCode::Escape);
+        assert!(sim.model().last_idle_escape.is_some(), "normal Esc on an empty draft is today's idle Esc");
+        // with a draft the idle Esc does nothing, as before
+        let mut sim = helix_sim();
+        type_str(&mut sim, "text");
+        tap(&mut sim, KeyCode::Escape);
+        tap(&mut sim, KeyCode::Escape);
+        assert!(sim.model().last_idle_escape.is_none());
+        assert_eq!(sim.model().input.text(), "text");
+    }
+
+    // 17
+    #[test]
+    fn enter_sends_in_both_modes_and_the_mode_is_insert_after_a_send() {
+        for normal in [false, true] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+            let model = PiFtuiModel::new(rx)
+                .with_submit_channel(submit_tx)
+                .with_editor_mode(Some("helix"));
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            type_str(&mut sim, "hi there");
+            if normal {
+                tap(&mut sim, KeyCode::Escape);
+                assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+            }
+            tap(&mut sim, KeyCode::Enter);
+            assert_eq!(
+                submit_rx.try_recv().expect("sent"),
+                UiCommand::Prompt("hi there".into()),
+                "normal={normal}"
+            );
+            assert_eq!(hx_mode(&sim), helix::Mode::Insert);
+            assert!(sim.model().input.is_empty());
+        }
+    }
+
+    // 18
+    #[test]
+    fn the_completion_popup_gets_its_keys_first() {
+        let mut sim = helix_sim();
+        type_str(&mut sim, "/he");
+        assert!(sim.model().completion_visible());
+        tap(&mut sim, KeyCode::Escape);
+        assert!(!sim.model().autocomplete.open, "Esc closes the popup");
+        assert_eq!(hx_mode(&sim), helix::Mode::Insert, "and stays in insert mode");
+        assert_eq!(sim.model().input.text(), "/he");
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+        // a picker owns the keys too: j moves its list, Esc closes it only
+        sim.model_mut().picker = Some(PickerOverlay::new(
+            "Select model",
+            (0..5).map(|i| format!("provider/model-{i}")).collect(),
+            Vec::new(),
+            PickerKind::Model,
+        ));
+        type_str(&mut sim, "j");
+        assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
+        assert_eq!(sim.model().input.text(), "/he");
+        tap(&mut sim, KeyCode::Escape);
+        assert!(sim.model().picker.is_none());
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal, "the mode did not change");
+    }
+
+    // 19
+    #[test]
+    fn login_fields_and_ask_cards_use_plain_typing_and_never_feed_the_register() {
+        let mut sim = helix_sim();
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+        sim.model_mut().login_pending = Some((String::from("provider"), false));
+        type_str(&mut sim, "sk-dyw");
+        assert_eq!(sim.model().input.text(), "sk-dyw", "a secret is typed, never a command");
+        assert_eq!(sim.model().editor_mode_label(), Some("INS"));
+        sim.model_mut().login_pending = None;
+        sim.model_mut().input.set_text("abc");
+        // nothing from the login field reached the register: p pastes nothing
+        type_str(&mut sim, "p");
+        assert_eq!(sim.model().input.text(), "abc");
+
+        let mut sim = helix_sim();
+        tap(&mut sim, KeyCode::Escape);
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "helix-ask",
+            vec![question("Name?", &[], false)],
+        ))));
+        assert!(sim.model().active_ask.is_some());
+        type_str(&mut sim, "dw");
+        assert_eq!(sim.model().input.text(), "dw", "an ask card takes plain text");
+        tap(&mut sim, KeyCode::Escape);
+        assert!(sim.model().active_ask.is_none(), "Esc dismisses the card as before");
+    }
+
+    // 20
+    #[test]
+    fn chords_arrows_history_paste_and_set_text_work_in_normal_mode() {
+        let mut sim = helix_sim();
+        type_str(&mut sim, "one two");
+        tap(&mut sim, KeyCode::Escape);
+        // a letter in normal mode never reaches the text
+        type_str(&mut sim, "q");
+        assert_eq!(sim.model().input.text(), "one two");
+        // Ctrl chords and arrows keep their meaning
+        sim.inject_event(key(KeyCode::Char('a'), Modifiers::CTRL));
+        sim.inject_event(key(KeyCode::Right, Modifiers::empty()));
+        assert_eq!(sim.model().input.cursor().grapheme, 1);
+        // paste in normal mode inserts and stays in normal mode
+        sim.inject_event(Event::Paste(ftui::PasteEvent::new("XY", true)));
+        assert_eq!(sim.model().input.text(), "oXYne two");
+        assert_eq!(hx_mode(&sim), helix::Mode::Normal);
+        type_str(&mut sim, "w");
+        assert_eq!(sim.model().input.text(), "oXYne two", "w only selects");
+        // Up/Down history works from normal mode
+        sim.model_mut().input_history = vec![String::from("older"), String::from("newer")];
+        sim.model_mut().input.set_text("");
+        tap(&mut sim, KeyCode::Up);
+        assert_eq!(sim.model().input.text(), "newer");
+        // a replaced draft leaves a valid cursor: the next command works on it
+        type_str(&mut sim, "hd");
+        assert_eq!(sim.model().input.text(), "newe", "the cursor after set_text is valid");
+        // set_text from elsewhere (dequeue, editor) with other text is safe
+        sim.model_mut().input.set_text("кириллица 😀 e\u{301}");
+        type_str(&mut sim, "wbdhhhxdp");
+        assert!(!sim.model().input.text().is_empty());
+    }
+
+    // 21
+    #[test]
+    fn the_status_row_shows_the_mode_and_keeps_its_layout() {
+        let snapshot = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("GPT"),
+            mode: String::from("act"),
+            cwd: String::from("~/dev/infra"),
+            vcs: Some(String::from("main")),
+            context_pct: 42,
+            context_window: 500_000,
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        let mut sim = helix_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(snapshot.clone())));
+        let shown = buffer_text(sim.capture_frame(100, 8), 100, 8);
+        assert!(shown.contains("INS") && shown.contains("~/dev/infra"), "{shown}");
+        tap(&mut sim, KeyCode::Escape);
+        assert!(buffer_text(sim.capture_frame(100, 8), 100, 8).contains("NOR"));
+        type_str(&mut sim, "v");
+        assert!(buffer_text(sim.capture_frame(100, 8), 100, 8).contains("SEL"));
+        // without the setting there is no label
+        let (_tx, model) = new_model();
+        let mut plain = ProgramSimulator::new(model);
+        plain.init();
+        plain.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(snapshot.clone())));
+        let shown = buffer_text(plain.capture_frame(100, 8), 100, 8);
+        assert!(!shown.contains("INS") && !shown.contains("NOR"), "{shown}");
+        // narrow rows: never wider than the row; the label only takes free room
+        for width in 0..=100 {
+            let palette = FtuiPalette::default();
+            let plain = render_compact_status(&snapshot, width, &palette, None);
+            let with = render_compact_status(&snapshot, width, &palette, Some("NOR"));
+            let total: usize = with.iter().map(|span| display_width(span.as_str())).sum();
+            assert!(total <= width, "{width}: overflow");
+            let texts = |spans: &[ftui::text::Span<'static>]| -> Vec<String> {
+                spans.iter().map(|span| span.as_str().to_owned()).collect()
+            };
+            let (plain, with) = (texts(&plain), texts(&with));
+            if !with.iter().any(|text| text == "NOR") {
+                assert_eq!(plain, with, "{width}: no label means no change");
+            }
+        }
+    }
+
+    // 22
+    #[test]
+    fn the_cursor_is_a_bar_in_insert_mode_and_a_block_in_normal_and_select() {
+        let mut sim = helix_sim();
+        type_str(&mut sim, "abc");
+        assert!(sim.model().shape_writes.is_empty(), "insert is the writer's bar already");
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(sim.model().shape_writes, vec!["\x1b[2 q"]);
+        type_str(&mut sim, "hh");
+        type_str(&mut sim, "v");
+        assert_eq!(sim.model().shape_writes.len(), 1, "select is a block too: no new write");
+        tap(&mut sim, KeyCode::Escape);
+        type_str(&mut sim, "i");
+        assert_eq!(sim.model().shape_writes, vec!["\x1b[2 q", "\x1b[6 q"]);
+        // frames and heartbeats write nothing
+        let _ = sim.capture_frame(60, 8);
+        sim.send(PiFtuiMsg::Term(Event::Tick));
+        assert_eq!(sim.model().shape_writes.len(), 2);
+        // cards and login fields are plain typing: the bar again
+        tap(&mut sim, KeyCode::Escape);
+        assert_eq!(sim.model().shape_writes.last(), Some(&"\x1b[2 q"));
+        sim.model_mut().login_pending = Some((String::from("p"), false));
+        type_str(&mut sim, "x");
+        assert_eq!(sim.model().shape_writes.last(), Some(&"\x1b[6 q"));
+        // after the terminal came back from the shell the block is sent again
+        sim.model_mut().login_pending = None;
+        type_str(&mut sim, "");
+        sim.send(PiFtuiMsg::SuspendFinished(Ok((100, 30))));
+        sim.send(PiFtuiMsg::Term(Event::Tick));
+        assert_eq!(sim.model().shape_writes.last(), Some(&"\x1b[2 q"));
+    }
+
     fn status_text(window: u32, width: usize) -> Vec<String> {
         let snapshot = crate::interactive::FtuiStatusSnapshot {
             model: String::from("GPT"),
@@ -39939,7 +40520,7 @@ mod tests {
             context_window: window,
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
-        render_compact_status(&snapshot, width, &FtuiPalette::default())
+        render_compact_status(&snapshot, width, &FtuiPalette::default(), None)
             .iter()
             .map(|span| span.as_str().to_owned())
             .collect()

@@ -897,6 +897,39 @@ impl TextArea {
         self.ensure_cursor_visible();
     }
 
+    /// Cursor as a byte offset into [`Self::text`].
+    #[must_use]
+    pub fn cursor_byte(&self) -> usize {
+        CursorNavigator::new(self.editor.rope()).to_byte_index(self.editor.cursor())
+    }
+
+    /// The fixed end of the selection as a byte offset, when one is active.
+    #[must_use]
+    pub fn selection_anchor_byte(&self) -> Option<usize> {
+        let nav = CursorNavigator::new(self.editor.rope());
+        self.editor
+            .selection()
+            .map(|selection| nav.to_byte_index(selection.anchor))
+            .filter(|anchor| *anchor != self.cursor_byte())
+    }
+
+    /// Put the cursor at byte `caret`, selecting back to `anchor` if given.
+    /// Offsets inside a cluster are clamped by the editor.
+    pub fn set_caret_bytes(&mut self, caret: usize, anchor: Option<usize>) {
+        self.reset_mouse_interaction();
+        let nav = CursorNavigator::new(self.editor.rope());
+        let caret_pos = nav.from_byte_index(caret.min(self.editor.rope().len_bytes()));
+        let anchor_pos = anchor.map(|a| nav.from_byte_index(a.min(self.editor.rope().len_bytes())));
+        match anchor_pos {
+            Some(anchor_pos) if anchor_pos != caret_pos => {
+                self.editor.set_cursor(anchor_pos);
+                self.editor.extend_selection_to(caret_pos);
+            }
+            _ => self.editor.set_cursor(caret_pos),
+        }
+        self.ensure_cursor_visible();
+    }
+
     /// Whether the textarea is empty.
     #[inline]
     #[must_use]
