@@ -316,13 +316,30 @@ impl AutocompleteProvider {
             }
         }
 
-        // Skills (`/skill:<name>`) — listed here too so skills are
-        // discoverable from a bare `/` or partial prefix, not only after the
-        // user already knows to type the literal `/skill:` prefix.
+        // Skills run as `/name`, so they show up from a bare `/` or a
+        // partial prefix, not only after the user types `/skill:`.
         if self.catalog.enable_skill_commands {
             for skill in &self.catalog.skills {
-                let full = format!("skill:{}", skill.name);
-                if let Some((is_prefix, score)) = fuzzy_match_score(&full, query) {
+                // A built-in command, an extension command or a template owns
+                // its name; the skill then keeps only its long form.
+                let taken = is_builtin_command_name(&skill.name)
+                    || self
+                        .catalog
+                        .extension_commands
+                        .iter()
+                        .chain(&self.catalog.prompt_templates)
+                        .any(|entry| entry.name == skill.name);
+                // The long form also stays findable by its `skill` prefix.
+                let bare = if taken {
+                    None
+                } else {
+                    fuzzy_match_score(&skill.name, query).map(|m| (skill.name.clone(), m))
+                };
+                let found = bare.or_else(|| {
+                    let long = format!("skill:{}", skill.name);
+                    fuzzy_match_score(&long, query).map(|m| (long, m))
+                });
+                if let Some((full, (is_prefix, score))) = found {
                     let label = format!("/{full}");
                     items.push(ScoredItem {
                         is_prefix,
@@ -813,6 +830,14 @@ fn walk_project_files(cwd: &Path) -> Vec<String> {
 struct BuiltinSlashCommand {
     name: &'static str,
     description: &'static str,
+}
+
+/// True when `name` is a built-in slash command or one of its aliases,
+/// including the commands only the FrankenTUI routing handles.
+pub(crate) fn is_builtin_command_name(name: &str) -> bool {
+    builtin_slash_commands().iter().any(|cmd| cmd.name == name)
+        || crate::interactive::UI_ONLY_COMMANDS.contains(&name)
+        || crate::interactive::SlashCommand::parse(&format!("/{name}")).is_some()
 }
 
 // A flat static data table of built-in slash commands; not splittable into a
@@ -1415,6 +1440,89 @@ mod tests {
         let cmds = builtin_slash_commands();
         assert!(cmds.iter().any(|c| c.name == "btw"));
         assert!(cmds.iter().any(|c| c.name == "tan"));
+    }
+
+    fn skill_entry(name: &str) -> NamedEntry {
+        NamedEntry {
+            name: name.to_string(),
+            description: Some(format!("run {name}")),
+        }
+    }
+
+    #[test]
+    fn completion_lists_skills_by_bare_name() {
+        let catalog = AutocompleteCatalog {
+            prompt_templates: Vec::new(),
+            skills: vec![skill_entry("x"), skill_entry("xp"), skill_entry("xp-rules")],
+            extension_commands: Vec::new(),
+            enable_skill_commands: true,
+        };
+        let mut provider = AutocompleteProvider::new(PathBuf::from("."), catalog);
+
+        let resp = provider.suggest("/x", 2);
+
+        let mut skills: Vec<_> = resp
+            .items
+            .iter()
+            .filter(|item| item.kind == AutocompleteItemKind::Skill)
+            .map(|item| {
+                (
+                    item.label.as_str(),
+                    item.insert.as_str(),
+                    item.description.as_deref(),
+                )
+            })
+            .collect();
+        skills.sort_unstable();
+        assert_eq!(
+            skills,
+            [
+                ("/x", "/x", Some("run x")),
+                ("/xp", "/xp", Some("run xp")),
+                ("/xp-rules", "/xp-rules", Some("run xp-rules")),
+            ]
+        );
+    }
+
+    #[test]
+    fn completion_uses_the_long_form_for_a_taken_name() {
+        let entry = |name: &str| NamedEntry {
+            name: name.to_string(),
+            description: None,
+        };
+        let catalog = AutocompleteCatalog {
+            prompt_templates: vec![entry("fix")],
+            skills: vec![
+                skill_entry("review"),
+                skill_entry("deploy"),
+                skill_entry("fix"),
+                skill_entry("free"),
+            ],
+            extension_commands: vec![entry("deploy")],
+            enable_skill_commands: true,
+        };
+        let mut provider = AutocompleteProvider::new(PathBuf::from("."), catalog);
+        let skill_inserts = |provider: &mut AutocompleteProvider, text: &str| {
+            let mut inserts: Vec<_> = provider
+                .suggest(text, text.len())
+                .items
+                .into_iter()
+                .filter(|item| item.kind == AutocompleteItemKind::Skill)
+                .map(|item| item.insert)
+                .collect();
+            inserts.sort_unstable();
+            inserts
+        };
+
+        // `/review` is a built-in command, so the skill needs its long form.
+        let resp = provider.suggest("/rev", 4);
+        assert!(resp.items.iter().any(|item| item.insert == "/review"
+            && item.kind == AutocompleteItemKind::SlashCommand));
+        assert_eq!(skill_inserts(&mut provider, "/rev"), ["/skill:review"]);
+        // An extension command or a prompt template also owns its name.
+        assert_eq!(skill_inserts(&mut provider, "/dep"), ["/skill:deploy"]);
+        assert_eq!(skill_inserts(&mut provider, "/fi"), ["/skill:fix"]);
+        assert_eq!(skill_inserts(&mut provider, "/fre"), ["/free"]);
     }
 
     #[test]

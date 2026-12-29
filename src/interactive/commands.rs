@@ -223,6 +223,34 @@ fn spawn_bash_completion(
     }
 }
 
+/// Commands only the FrankenTUI routing handles: neither `SlashCommand` nor
+/// the completion table knows them, but a skill must not take their names.
+/// `ui_only_commands_own_their_names` checks the list against the routing.
+pub(crate) const UI_ONLY_COMMANDS: &[&str] = &[
+    "branch",
+    "context",
+    "delete",
+    "dirs",
+    "dump",
+    "extensions",
+    "jobs",
+    "open",
+    "pin",
+    "plan-review",
+    "queue",
+    "reload-plugins",
+    "rename",
+    "restart",
+    "shake",
+    "skillful",
+    "skills",
+    "stats",
+    "status",
+    "switch",
+    "todo",
+    "tools",
+];
+
 /// Commands handled by classic, including guidance for FrankenTUI-only features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -536,7 +564,7 @@ impl SlashCommand {
     • Use Shift+Enter (Ctrl+Enter on Windows) to insert a newline
     • Use PageUp/PageDown to scroll conversation history
     • Use Escape to cancel current input
-    • Use /skill:name or /template to expand resources"
+    • Use /name to run a skill (/skill:name when the name is taken) or /template to expand a prompt template"
     }
 }
 

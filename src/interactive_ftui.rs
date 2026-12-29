@@ -5943,7 +5943,15 @@ impl PiFtuiModel {
         if self.queue_compaction_command(&clean) {
             return;
         }
-        if clean.starts_with('/') || clean.starts_with('!') {
+        // A bare skill name is plain input for the running turn, like text.
+        // An extension command of that name wins; the catalog the UI holds
+        // names it even when the live registry has no manager yet.
+        let skill_by_name = extension_command_name(&self.extension_commands, token).is_none()
+            && self
+                .steer_resources
+                .as_ref()
+                .is_some_and(|resources| resources.skill_command_for_name(&clean) != clean);
+        if (clean.starts_with('/') && !skill_by_name) || clean.starts_with('!') {
             // The text stays in the editor for after the turn.
             self.push_entry(
                 EntryRole::Error,
@@ -6923,7 +6931,7 @@ impl PiFtuiModel {
                      /handoff --import <bundle>, /prewalk [into] | restart [from] [into] | status | off, /approval [mode], \
                      /advisor [on|off|status], /memory [view|list|search|forget|sync], /hub [id], \
                      /security [paths], /plugins, /open, /reload-plugins, \
-                     /scoped-models [patterns|clear], /template [name args], /templates, /ssh, \
+                     /scoped-models [patterns|clear], /template [name args], /templates, /<skill> [args], /ssh, \
                      /context, /todo, /jobs, /stats, /settings (F2), /web [pair|inbox|revoke], /help, \
                      /restart, /exit, !<cmd> (runs + sends output to the agent), !!<cmd> \
                      (display-only)\n\
@@ -12729,7 +12737,8 @@ fn prepare_prompt_with_source(
     workspace: Option<&crate::workspace::WorkspaceHandle>,
     file_options: crate::tools::FileArgumentOptions,
 ) -> std::result::Result<(String, Vec<crate::model::ContentBlock>, String), String> {
-    let expand = |text: &str| resources.map_or_else(|| text.to_string(), |r| r.expand_input(text));
+    let expand =
+        |text: &str| resources.map_or_else(|| text.to_string(), |r| r.expand_typed_input(text));
     let (without_refs, refs) = crate::interactive::extract_file_references(prompt, |path| {
         let resolved = crate::tools::resolve_read_path(path, cwd);
         (resolved.exists() && !crate::interactive::names_an_empty_file(&resolved))
@@ -12910,7 +12919,7 @@ fn expand_initial_prompt(
             .strip_suffix(&initial.keyword_scan_source)
             .map(str::len)
     {
-        let expanded = resources.expand_input(&initial.keyword_scan_source);
+        let expanded = resources.expand_typed_input(&initial.keyword_scan_source);
         initial.text.truncate(prefix_len);
         initial.text.push_str(&expanded);
     }
@@ -13025,6 +13034,27 @@ fn template_prompt(
         format!("/{name} {args}")
     };
     Some(resources.expand_input(&input))
+}
+
+/// `/name args` as a skill turn: the `/skill:name args` input when `name` is
+/// an enabled skill, no template has the name and no extension claims it.
+fn skill_prompt(
+    resources: Option<&crate::resources::ResourceLoader>,
+    extension_claims: bool,
+    name: &str,
+    args: &str,
+) -> Option<String> {
+    let resources = resources?;
+    if extension_claims {
+        return None;
+    }
+    let input = if args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {args}")
+    };
+    let command = resources.skill_command_for_name(&input);
+    (command != input).then_some(command)
 }
 
 async fn run_extension_command(
@@ -17125,6 +17155,21 @@ pub fn run(
                                 } else {
                                     format!("/{name} {args}")
                                 };
+                                run_typed_prompt(
+                                    &mut handle,
+                                    input,
+                                    driver_resources.as_ref(),
+                                    &bash_cwd,
+                                    &agent_tx,
+                                    &driver_turn_control,
+                                    &driver_turn_abort,
+                                )
+                                .await;
+                            } else if let Some(input) =
+                                skill_prompt(driver_resources.as_ref(), claimed, &name, &args)
+                            {
+                                // Last in the order: built-in, extension,
+                                // template, then a skill by its bare name.
                                 run_typed_prompt(
                                     &mut handle,
                                     input,
@@ -39603,6 +39648,61 @@ mod tests {
         assert_eq!(template_prompt(None, false, "fix", ""), None);
     }
 
+    fn skill_resources(dir: &std::path::Path) -> crate::resources::ResourceLoader {
+        let base_dir = dir.join("xp");
+        std::fs::create_dir_all(&base_dir).expect("skill dir");
+        let file_path = base_dir.join("SKILL.md");
+        std::fs::write(&file_path, "---\nname: xp\n---\nWork in small steps.").expect("skill");
+        let mut resources = crate::resources::ResourceLoader::empty(true);
+        resources.push_skill_for_tests(crate::resources::Skill {
+            name: "xp".to_string(),
+            description: "Extreme programming".to_string(),
+            file_path,
+            base_dir,
+            source: "test".to_string(),
+            disable_model_invocation: false,
+            user_invocable: true,
+        });
+        resources
+    }
+
+    #[test]
+    fn slash_skill_starts_a_turn_in_the_ui() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let resources = skill_resources(dir.path());
+
+        // Typed `/xp args` leaves the editor as a command for the driver ...
+        let (_tx, model) = new_model();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let mut sim = ProgramSimulator::new(model.with_submit_channel(submit_tx));
+        sim.init();
+        type_str(&mut sim, "/xp split it; then go");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let Ok(UiCommand::ExtensionCommand { name, args }) = submit_rx.try_recv() else {
+            panic!("a bare skill name goes to the driver");
+        };
+        assert_eq!((name.as_str(), args.as_str()), ("xp", "split it; then go"));
+
+        // ... which runs it as a skill turn, arguments unchanged.
+        assert_eq!(
+            skill_prompt(Some(&resources), false, &name, &args).as_deref(),
+            Some("/skill:xp split it; then go")
+        );
+        assert_eq!(skill_prompt(Some(&resources), false, "xp", "").as_deref(), Some("/skill:xp"));
+        let (text, attachments) = prepare_prompt(
+            "/xp split it; then go",
+            Some(&resources),
+            dir.path(),
+            None,
+            crate::tools::FileArgumentOptions::default(),
+        )
+        .expect("prepared");
+        assert!(attachments.is_empty());
+        assert!(text.contains("<skill name=\"xp\""), "{text}");
+        assert!(text.contains("Work in small steps."), "{text}");
+        assert!(text.ends_with("\n\nsplit it; then go"), "{text}");
+    }
+
     fn captured_ftui_workspace_trust(
         cwd: &std::path::Path,
         global_dir: &std::path::Path,
@@ -41150,6 +41250,136 @@ mod tests {
         sim.init();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         (sim, control)
+    }
+
+    #[test]
+    fn slash_skill_works_during_a_running_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut sim, control) = working_helix_sim();
+        sim.model_mut().steer_resources = Some(skill_resources(dir.path()));
+        sim.model_mut().input.set_text("/xp go on; carefully");
+
+        sim.model_mut().submit_mid_turn(false);
+
+        let pending = control.take_pending();
+        assert_eq!(pending.len(), 1, "queued for the running turn");
+        assert_eq!(pending[0].text, "/xp go on; carefully");
+        let sent = serde_json::to_string(&pending[0].content).expect("content");
+        assert!(sent.contains("<skill name=\\\"xp\\\""), "{sent}");
+        assert!(sent.contains("Work in small steps."), "{sent}");
+        assert!(sent.contains("go on; carefully"), "{sent}");
+        assert!(sim.model().input.text().is_empty());
+        assert!(
+            sim.model()
+                .transcript
+                .iter()
+                .all(|entry| entry.role != EntryRole::Error)
+        );
+    }
+
+    #[test]
+    fn builtin_and_extension_commands_keep_their_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut resources = skill_resources(dir.path());
+        for name in ["review", "deploy"] {
+            let mut skill = resources.skills()[0].clone();
+            skill.name = name.to_string();
+            resources.push_skill_for_tests(skill);
+        }
+
+        // `/review` is a built-in command; an extension owns `/deploy`.
+        assert_eq!(skill_prompt(Some(&resources), false, "review", "x"), None);
+        assert_eq!(skill_prompt(Some(&resources), true, "deploy", "x"), None);
+        assert_eq!(
+            skill_prompt(Some(&resources), false, "deploy", "x").as_deref(),
+            Some("/skill:deploy x")
+        );
+        assert_eq!(resources.expand_typed_input("/review x"), "/review x");
+
+        // Mid-turn, a built-in name still waits for the turn to end.
+        let (mut sim, control) = working_helix_sim();
+        sim.model_mut().steer_resources = Some(resources);
+        sim.model_mut().input.set_text("/review x");
+        sim.model_mut().submit_mid_turn(false);
+        assert!(control.take_pending().is_empty());
+        assert_eq!(sim.model().input.text(), "/review x");
+
+        // A registered extension command wins over a skill mid-turn too, and
+        // waits for the turn as before. The live registry may not hold the
+        // manager yet; the catalog the UI already got still names it.
+        sim.model_mut().extension_command_registry = Some(Arc::new(Mutex::new(None)));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AutocompleteCatalog(
+            AutocompleteCatalog {
+                extension_commands: vec![crate::autocomplete::NamedEntry {
+                    name: "deploy".to_string(),
+                    description: None,
+                }],
+                ..AutocompleteCatalog::default()
+            },
+        )));
+        sim.model_mut().input.set_text("/deploy x");
+        sim.model_mut().submit_mid_turn(false);
+        assert!(control.take_pending().is_empty());
+        assert_eq!(sim.model().input.text(), "/deploy x");
+    }
+
+    /// Does the FrankenTUI routing handle `/name` itself, without the
+    /// extension runtime?
+    fn routes_locally(name: &str) -> bool {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        model.route_slash_command(&format!("/{name}"))
+            && !matches!(submit_rx.try_recv(), Ok(UiCommand::ExtensionCommand { .. }))
+    }
+
+    #[test]
+    fn ui_only_commands_own_their_names() {
+        for name in crate::interactive::UI_ONLY_COMMANDS {
+            assert!(routes_locally(name), "/{name} is not handled by the routing");
+        }
+
+        // Every `"/name"` this file spells out and the routing handles must
+        // be known as a command, so the list cannot miss a name.
+        let src = include_str!("interactive_ftui.rs");
+        let mut missing = std::collections::BTreeSet::new();
+        for (at, _) in src.match_indices("\"/") {
+            let rest = &src[at + 2..];
+            let end = rest
+                .find(|c: char| {
+                    !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '?')
+                })
+                .unwrap_or(0);
+            let name = &rest[..end];
+            if end > 0
+                && rest[end..].starts_with('"')
+                && routes_locally(name)
+                && !crate::autocomplete::is_builtin_command_name(name)
+            {
+                missing.insert(name.to_string());
+            }
+        }
+        assert!(missing.is_empty(), "add to UI_ONLY_COMMANDS: {missing:?}");
+
+        // A skill cannot take such a name: no bare run, long form in completion.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut resources = skill_resources(dir.path());
+        let mut skill = resources.skills()[0].clone();
+        skill.name = "restart".to_string();
+        resources.push_skill_for_tests(skill);
+        assert_eq!(resources.skill_command_for_name("/restart x"), "/restart x");
+        let mut provider = crate::autocomplete::AutocompleteProvider::new(
+            std::path::PathBuf::from("."),
+            AutocompleteCatalog::from_resources(&resources),
+        );
+        let inserts: Vec<_> = provider
+            .suggest("/rest", 5)
+            .items
+            .into_iter()
+            .filter(|item| item.kind == crate::autocomplete::AutocompleteItemKind::Skill)
+            .map(|item| item.insert)
+            .collect();
+        assert_eq!(inserts, ["/skill:restart"]);
     }
 
     // 14

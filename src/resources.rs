@@ -654,6 +654,12 @@ impl ResourceLoader {
         self.prompts.push(template);
     }
 
+    /// Test-only: inject a skill directly, bypassing disk loading.
+    #[cfg(test)]
+    pub(crate) fn push_skill_for_tests(&mut self, skill: Skill) {
+        self.skills.push(skill);
+    }
+
     pub fn prompts(&self) -> &[PromptTemplate] {
         &self.prompts
     }
@@ -744,6 +750,34 @@ impl ResourceLoader {
             expanded = expand_skill_command(&expanded, &self.skills);
         }
         expand_prompt_template(&expanded, &self.prompts)
+    }
+
+    /// `/name args` -> `/skill:name args` when `name` is a skill. The
+    /// arguments are passed on unchanged.
+    pub fn skill_command_for_name(&self, text: &str) -> String {
+        let Some(rest) = text.strip_prefix('/') else {
+            return text.to_string();
+        };
+        let name = rest.split(char::is_whitespace).next().unwrap_or("");
+        if self.enable_skill_commands
+            && !name.is_empty()
+            && !crate::autocomplete::is_builtin_command_name(name)
+            && !self.prompts.iter().any(|template| template.name == name)
+            && self
+                .skills
+                .iter()
+                .any(|skill| skill.name == name && skill.user_invocable)
+        {
+            format!("/skill:{rest}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Expand what the user typed: a bare `/skill-name` runs the skill, then
+    /// `/skill:` commands and prompt templates expand as in `expand_input`.
+    pub fn expand_typed_input(&self, text: &str) -> String {
+        self.expand_input(&self.skill_command_for_name(text))
     }
 
     /// Expand an explicitly invoked side template without reinterpreting its
@@ -3150,6 +3184,73 @@ mod tests {
             command,
             "an oversized /skill source must not expand through an unbounded reread"
         );
+    }
+
+    fn named_skill(name: &str) -> Skill {
+        Skill {
+            name: name.to_string(),
+            description: format!("{name} skill"),
+            file_path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+            base_dir: PathBuf::from(format!("/tmp/{name}")),
+            source: "test".to_string(),
+            disable_model_invocation: false,
+            user_invocable: true,
+        }
+    }
+
+    #[test]
+    fn a_bare_skill_name_becomes_the_skill_command() {
+        let mut resources = ResourceLoader::empty(true);
+        resources.skills.push(named_skill("xp"));
+        resources.skills.push(named_skill("tmp"));
+        for (input, expected) in [
+            ("/xp a; b", "/skill:xp a; b"),
+            ("/xp", "/skill:xp"),
+            ("/xp\tgo \"two words\"", "/skill:xp\tgo \"two words\""),
+            // Unknown names, other words and paths stay as they are.
+            ("/nope a", "/nope a"),
+            ("/xpa a", "/xpa a"),
+            ("xp a", "xp a"),
+            ("/skill:xp a", "/skill:xp a"),
+            ("/tmp/x", "/tmp/x"),
+            ("/home", "/home"),
+            ("a /xp", "a /xp"),
+            ("/", "/"),
+        ] {
+            assert_eq!(resources.skill_command_for_name(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn disabled_or_hidden_skills_do_not_run_by_name() {
+        let mut hidden = named_skill("secret");
+        hidden.user_invocable = false;
+        let mut resources = ResourceLoader::empty(true);
+        resources.skills.push(named_skill("xp"));
+        resources.skills.push(hidden);
+        assert_eq!(resources.skill_command_for_name("/secret a"), "/secret a");
+        assert_eq!(resources.skill_command_for_name("/xp a"), "/skill:xp a");
+
+        resources.enable_skill_commands = false;
+        assert_eq!(resources.skill_command_for_name("/xp a"), "/xp a");
+    }
+
+    #[test]
+    fn a_template_with_the_same_name_wins() {
+        let mut resources = ResourceLoader::empty(true);
+        resources.skills.push(named_skill("review"));
+        resources.skills.push(named_skill("xp"));
+        resources.prompts.push(PromptTemplate {
+            name: "review".to_string(),
+            description: "Review code".to_string(),
+            content: "Review $1 carefully".to_string(),
+            side: false,
+            source: "user".to_string(),
+            file_path: PathBuf::from("/tmp/review.md"),
+        });
+        assert_eq!(resources.skill_command_for_name("/review a.rs"), "/review a.rs");
+        assert_eq!(resources.expand_typed_input("/review a.rs"), "Review a.rs carefully");
+        assert_eq!(resources.skill_command_for_name("/xp a.rs"), "/skill:xp a.rs");
     }
 
     #[test]

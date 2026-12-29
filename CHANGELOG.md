@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Run a skill with `/name`.**
+  `/xp args` runs the skill `xp` like `/skill:xp args`. A built-in command, an extension command or a prompt template with the same name wins, and completion then shows `/skill:name`. Skills with `user-invocable: false` and all skills with `enable_skill_commands: false` stay out. This also works for a message during a running turn, for the start prompt and for `-p`.
+
 - **First-start options screen and a bundled Claude Code provider.**
   Helix keys (`editor_mode`), next-message suggestions (`prompt_suggestions`, now off by default) and the Claude subscription provider (`claude_code_provider`, bundled in the binary and loaded through the normal extension policy) are offered once on the first interactive start and can be changed in `/settings` at any time, with effect at once. The screen is recorded with `options_offered`.
 
@@ -67,6 +70,11 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 - **Workspace MSRV raised to Rust 1.97** alongside updated `fsqlite` and `asupersync` floors.
 
 ### Fixed
+
+- **Delete rule matches real words.**
+  The recursive-delete check now reads words and options, so harmless commands such as `git log --format=... -- ~/dir` or `docker run --rm` no longer count as `rm -rf`. Forms such as `$(rm -rf /)` and `a=-rf; rm $a /` stay blocked.
+- **Image paste on Wayland.**
+  Ctrl+V reads the Wayland clipboard through arboard and falls back to `wl-paste`. The read runs off the UI thread, and the error line shows the real reason instead of "No image".
 
 - **Recovered plan ownership follows classic TUI and RPC navigation.**
   Startup, session replacement, branch navigation, and forks restore checkpoint-only planning restrictions and bind durable submission to the accepted session. Copied fork checkpoints receive the new session identity before saving; invalid targets preserve current approval and files. Recovered proposals require fresh review, disabled built-ins stay off, and goal/ACP replay keeps unreadable histories read-only.

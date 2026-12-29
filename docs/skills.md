@@ -108,9 +108,19 @@ You can explicitly invoke a skill using the slash command:
 
 This effectively wraps your prompt with the skill's instructions.
 
+You can also type the bare name, such as `/sql-expert "Optimize this query..."`.
+The first word must be exactly `/name`; a path such as `/tmp/x` stays text.
+Pi checks a name in this order: built-in command, extension command, prompt
+template, skill. If a built-in command, an extension command or a prompt
+template has the same name, use `/skill:name`. Completion then lists the skill as
+`/skill:name`.
+
+A skill with `user-invocable: false` is not listed and does not run by name. No
+skill runs by name when `enable_skill_commands` is `false`.
+
 ## Configuration
 
-To disable the `/skill:` slash commands, set `enable_skill_commands` to `false` in `settings.json`.
+To disable the `/skill:` and `/name` skill commands, set `enable_skill_commands` to `false` in `settings.json`.
 
 `--no-skills` disables automatic discovery, configured `skills` entries, installed
 package skills, and managed skills. Explicit `--skill` paths and skills supplied

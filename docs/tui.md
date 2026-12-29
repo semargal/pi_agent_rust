@@ -110,6 +110,7 @@ check the full `pi --version` output, including the commit hash.
 | `/shake [notes]` | Alias for `/compact shake [notes]`. |
 | `/reload` | Reload skills/prompts from disk. |
 | `/template <name> [args]` | Expand a prompt template by name. |
+| `/<skill> [args]` | Run a skill by its bare name. A built-in command, extension command or prompt template with the same name wins; use `/skill:<name>` then. |
 | `/share` | Upload the current branch as bounded HTML to a secret, unlisted GitHub gist and show its URL. Secret gists are not private; anyone with the URL can view them. Pi redacts recognized secrets and the exact workspace cwd, but the transcript may still contain other sensitive local context. |
 | `/exit` (`/quit`, `/q`) | Exit Pi. |
 

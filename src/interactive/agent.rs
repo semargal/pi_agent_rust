@@ -4991,7 +4991,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             }
         }
 
-        if message.starts_with('/') && !message.starts_with("/skill:") {
+        // Last in the order: a skill runs by its bare name.
+        let skill_by_name = self.resources.skill_command_for_name(message) != message;
+        if message.starts_with('/') && !message.starts_with("/skill:") && !skill_by_name {
             let command = message.split_whitespace().next().unwrap_or(message);
             let error = format!("Unknown command: {command}");
             self.status_message = Some(error.clone());
@@ -5016,9 +5018,9 @@ After approving access in the browser, press Enter in Pi to complete login."
         let (message_without_refs, file_refs) = self.extract_file_references(&message_owned);
         let keyword_scan_source = message_without_refs.trim().to_string();
         let message_for_agent = if file_refs.is_empty() {
-            self.resources.expand_input(&message_owned)
+            self.resources.expand_typed_input(&message_owned)
         } else {
-            self.resources.expand_input(message_without_refs.trim())
+            self.resources.expand_typed_input(message_without_refs.trim())
         };
 
         if !file_refs.is_empty() {
@@ -6686,6 +6688,32 @@ mod stream_delta_batcher_tests {
                 .any(|entry| entry.value.contains("tc-plan")),
             "template expansion should record a history entry"
         );
+    }
+
+    #[test]
+    fn submit_message_runs_a_skill_by_its_bare_name() {
+        let (mut app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
+        app.resources = crate::resources::ResourceLoader::empty(true);
+        app.resources.push_skill_for_tests(crate::resources::Skill {
+            name: "tc-skill".to_string(),
+            description: "Test skill".to_string(),
+            file_path: std::path::PathBuf::from("tc-skill/SKILL.md"),
+            base_dir: std::path::PathBuf::from("tc-skill"),
+            source: "test".to_string(),
+            disable_model_invocation: false,
+            user_invocable: true,
+        });
+
+        let _ = app.submit_message("/tc-skill go on");
+        let _ = app.submit_message("/not-a-skill go on");
+
+        let unknown: Vec<_> = app
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("Unknown command"))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(unknown, ["Unknown command: /not-a-skill"]);
     }
 
     #[test]

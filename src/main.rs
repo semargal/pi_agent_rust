@@ -10575,7 +10575,7 @@ async fn run_print_mode_inner(
             .strip_suffix(&initial.keyword_scan_source)
             .unwrap_or(&initial.text)
             .to_string();
-        let expanded_source = resources.expand_input(&initial.keyword_scan_source);
+        let expanded_source = resources.expand_typed_input(&initial.keyword_scan_source);
         initial.text = generated_prefix + &expanded_source;
     }
 
@@ -10726,7 +10726,7 @@ async fn run_print_mode_inner(
                 }
             }
         } else {
-            let text = resources.expand_input(&request.text);
+            let text = resources.expand_typed_input(&request.text);
             if text.trim().is_empty() {
                 continue;
             }
@@ -12177,7 +12177,7 @@ async fn run_interactive_mode(
             .strip_suffix(&initial.keyword_scan_source)
             .unwrap_or(&initial.text)
             .to_string();
-        let expanded_source = resources.expand_input(&initial.keyword_scan_source);
+        let expanded_source = resources.expand_typed_input(&initial.keyword_scan_source);
         initial.text = generated_prefix + &expanded_source;
         pending.push(pi::interactive::PendingInput::ContentWithKeywordSource {
             content: pi::app::build_initial_content(&initial),
