@@ -74,6 +74,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Old pasted images are deleted.**
+  At the start, `pi-paste-*.png` files older than 7 days in the `pastes` folder of the config directory are deleted in the background. Only normal files with that name are removed, never links or folders. A sent image stays in the session file.
+
 - **No false warnings for skill headers.**
   List items such as `- Bash(git log:*)` in a skill header are no fields any more, and `argument-hint` is a known field.
 - **Delete rule matches real words.**

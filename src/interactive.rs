@@ -2864,6 +2864,12 @@ pub(crate) fn paste_clipboard_image() -> Result<PastedImageFile, ClipboardImageE
     PiApp::paste_image_from_clipboard().map(PastedImageFile::new)
 }
 
+/// Delete pasted images older than 7 days, in the background. The FTUI start
+/// calls it once.
+pub(crate) fn clean_old_pasted_images() {
+    keybindings::clean_old_pasted_images_in_background();
+}
+
 /// What to show for a model (gh #214): its models.json `name` when one is set
 /// and differs from the id, else `provider/id`. Display only: selection,
 /// cycling, and lookups keep using `provider/id`.

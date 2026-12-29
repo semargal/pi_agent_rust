@@ -36,6 +36,8 @@ The input area at the bottom.
 - **Single-line + multi-line editing** (see shortcuts below).
 - **Autocomplete** for `@file` references, `/commands`, and resource names.
 - Paste and editing behaviors follow the configured keybindings.
+- Pasted images (Ctrl+V) are saved in the `pastes` folder of the config directory.
+  At the start, Pi deletes `pi-paste-*.png` files there that are older than 7 days.
 
 ### Footer
 Displays session statistics and status.

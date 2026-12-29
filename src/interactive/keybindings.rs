@@ -1217,6 +1217,64 @@ fn paste_image_via_powershell() -> Option<PathBuf> {
     capture_clipboard_png(&mut command, &dir, std::time::Duration::from_secs(10))
 }
 
+/// Pasted images older than this are deleted at the start. A sent image is
+/// also in the session file; the age protects unsent drafts and input history.
+pub(super) const PASTE_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Delete the old pasted images in `dir`: only direct children named
+/// `pi-paste-*.png`, only regular files (a link is never followed), only when
+/// older than `max_age`. A time in the future or an unreadable time keeps the
+/// file. Errors are ignored.
+pub(super) fn delete_old_pasted_images(
+    dir: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("pi-paste-") && name.ends_with(".png")) {
+            continue;
+        }
+        let path = entry.path();
+        // `symlink_metadata`: a link is never followed, and is no regular file.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        // A time in the future makes `duration_since` fail: keep the file.
+        let Some(age) = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+        else {
+            continue;
+        };
+        if age > max_age {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Delete the old pasted images of this user, on a background thread so the
+/// start is not delayed.
+pub(super) fn clean_old_pasted_images_in_background() {
+    let dir = crate::config::Config::global_dir().join("pastes");
+    let _ = std::thread::Builder::new()
+        .name(String::from("paste-cleanup"))
+        .spawn(move || {
+            delete_old_pasted_images(&dir, std::time::SystemTime::now(), PASTE_MAX_AGE);
+        });
+}
+
 const WL_PASTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// True in a Wayland session on a platform where `wl-paste` can exist.
@@ -1885,6 +1943,51 @@ mod tests {
         let path = super::capture_clipboard_png(&mut command, &dir, timeout).unwrap();
         assert_eq!(path.parent(), Some(dir.as_path()));
         assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_pasted_images_are_deleted() {
+        use std::time::{Duration, SystemTime};
+
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("pastes");
+        std::fs::create_dir(&dir).unwrap();
+        let file = |name: &str, age: Duration| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(now - age).unwrap();
+            path
+        };
+        let old = file("pi-paste-old.png", 8 * day);
+        let fresh = file("pi-paste-fresh.png", 6 * day);
+        let other_name = file("holiday.png", 8 * day);
+        let other_type = file("pi-paste-notes.txt", 8 * day);
+        let future = dir.join("pi-paste-future.png");
+        let future_file = std::fs::File::create(&future).unwrap();
+        future_file.set_modified(now + day).unwrap();
+        // A folder with a matching name, and a link to an old file outside.
+        let folder = dir.join("pi-paste-folder.png");
+        std::fs::create_dir(&folder).unwrap();
+        let outside = temp.path().join("outside.png");
+        std::fs::File::create(&outside)
+            .unwrap()
+            .set_modified(now - 30 * day)
+            .unwrap();
+        let link = dir.join("pi-paste-link.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        super::delete_old_pasted_images(&dir, now, super::PASTE_MAX_AGE);
+
+        assert!(!old.exists(), "8 days old: deleted");
+        for kept in [&fresh, &other_name, &other_type, &future, &folder, &outside] {
+            assert!(kept.exists(), "{} stays", kept.display());
+        }
+        assert!(link.symlink_metadata().is_ok(), "the link stays");
+        // A missing folder is no error.
+        super::delete_old_pasted_images(&temp.path().join("none"), now, super::PASTE_MAX_AGE);
     }
 
     /// A stand-in for `wl-paste`: the tests never touch a real clipboard.

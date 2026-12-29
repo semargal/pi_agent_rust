@@ -16933,6 +16933,8 @@ pub fn run(
     mut autocomplete: AutocompleteLaunch,
 ) -> std::io::Result<()> {
     const DRIVER_STACK_BYTES: usize = 16 * 1024 * 1024;
+    // Old pasted images go in the background; the start does not wait.
+    crate::interactive::clean_old_pasted_images();
     // This synchronous boundary precedes terminal ownership and driver
     // creation. Native metadata I/O uses its own workers; no provider,
     // extension or MCP startup is run on this thread.
