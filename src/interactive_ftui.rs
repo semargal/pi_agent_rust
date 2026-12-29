@@ -58,7 +58,9 @@ use crate::autocomplete::{AutocompleteCatalog, AutocompleteItem, AutocompleteIte
 use crate::compaction::ManualCompactionMode;
 use crate::extensions::{ExtensionInteraction, ExtensionUiRequest, ExtensionUiResponse};
 use crate::interactive::program_status::{ProgramResume, ProgramStatus, TerminalStatus};
-use crate::interactive::{AutocompleteState, PiMsg, extension_commands_for_catalog};
+use crate::interactive::{
+    AutocompleteState, ClipboardImageError, PastedImageFile, PiMsg, extension_commands_for_catalog,
+};
 use crate::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
 use crate::interactive::{plan_commands, resolve_model_selector};
 use crate::keybindings::{AppAction, KeyBinding, KeyBindings};
@@ -121,11 +123,18 @@ pub enum PiFtuiMsg {
     /// Terminal ownership could not be recovered after an editor handoff.
     /// Exit through normal cleanup instead of polling a cooked console.
     TerminalFailed(String),
-    /// A clipboard image request finished off the loop thread (WSL). Only
-    /// the still-live request may insert its result into its owning draft.
+    /// Test-only: a clipboard image request finished with a plain reference.
+    /// Only the still-live request may insert it into its owning draft.
+    #[cfg(test)]
     PastedImage {
         request_id: u64,
         reference: Option<String>,
+    },
+    /// A clipboard read finished off the loop thread. The saved file is
+    /// deleted if this message is dropped or its draft has moved on.
+    ImagePasteFinished {
+        request_id: u64,
+        outcome: Result<PastedImageFile, ClipboardImageError>,
     },
 }
 
@@ -2662,6 +2671,8 @@ pub struct PiFtuiModel {
     /// completion path without accessing the test host's clipboard or WSL.
     #[cfg(test)]
     image_paste_task_override: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+    /// Reads the clipboard image; a field so tests never touch the real one.
+    image_reader: fn() -> Result<PastedImageFile, ClipboardImageError>,
     /// Blocking work an input handler queued for the runtime (a mid-turn
     /// `/btw`); the key handler returns it as a `Cmd::task`.
     pending_task: Option<Box<dyn FnOnce() -> PiFtuiMsg + Send>>,
@@ -3162,6 +3173,7 @@ impl PiFtuiModel {
             suspend_task_override: None,
             #[cfg(test)]
             image_paste_task_override: None,
+            image_reader: crate::interactive::paste_clipboard_image,
             pending_task: None,
             last_ctrl_c: None,
             tools_expanded: false,
@@ -4235,30 +4247,61 @@ impl PiFtuiModel {
         Some(request_id)
     }
 
+    #[cfg(test)]
     fn complete_image_paste(&mut self, request_id: u64, reference: Option<String>) {
+        self.finish_image_paste(request_id, reference.ok_or(ClipboardImageError::NoImage));
+    }
+
+    /// Apply a finished clipboard read. A saved file is kept only when the
+    /// draft that asked for it is still the live one.
+    fn complete_image_paste_file(
+        &mut self,
+        request_id: u64,
+        outcome: Result<PastedImageFile, ClipboardImageError>,
+    ) {
+        match outcome {
+            Ok(file) => {
+                if self.finish_image_paste(request_id, Ok(file.reference())) {
+                    file.keep();
+                }
+            }
+            Err(error) => {
+                self.finish_image_paste(request_id, Err(error));
+            }
+        }
+    }
+
+    /// False when the request is gone (stale draft, duplicate), so the
+    /// caller can remove what it saved.
+    fn finish_image_paste(
+        &mut self,
+        request_id: u64,
+        result: Result<String, ClipboardImageError>,
+    ) -> bool {
         self.discard_stale_image_pastes();
         let Some(index) = self
             .pending_image_pastes
             .iter()
             .position(|pending| pending.request_id == request_id)
         else {
-            return;
+            return false;
         };
         let pending = self
             .pending_image_pastes
             .remove(index)
             .expect("matching capture");
-        match reference {
-            Some(reference) => {
+        match result {
+            Ok(reference) => {
                 self.input.insert_text(&format!("{reference} "));
                 self.detach_edited_history();
                 self.maybe_trigger_autocomplete();
             }
-            None if self.error_banner == pending.banner_at_admission => {
-                self.error_banner = Some(String::from("No image on the clipboard to paste."));
+            Err(error) if self.error_banner == pending.banner_at_admission => {
+                self.error_banner = Some(error.message());
             }
-            None => {}
+            Err(_) => {}
         }
+        true
     }
 
     /// Remember a sent prompt for recall (consecutive repeats collapse) and
@@ -8986,19 +9029,14 @@ impl PiFtuiModel {
                             });
                         }
                         // The pasted screenshot is attached when the prompt
-                        // is sent, through its `@file` reference. PowerShell
-                        // captures run off the loop thread on Windows and WSL.
-                        if crate::interactive::windows_clipboard_images_use_powershell() {
-                            return Cmd::task(move || PiFtuiMsg::PastedImage {
-                                request_id,
-                                reference: crate::interactive::paste_clipboard_image_ref(),
-                            });
-                        }
-                        self.complete_image_paste(
+                        // is sent, through its `@file` reference. The read
+                        // runs off the loop thread: a slow clipboard tool
+                        // must not freeze the editor.
+                        let read = self.image_reader;
+                        return Cmd::task(move || PiFtuiMsg::ImagePasteFinished {
                             request_id,
-                            crate::interactive::paste_clipboard_image_ref(),
-                        );
-                        return Cmd::none();
+                            outcome: read(),
+                        });
                     }
                     Some(AppAction::ExpandTools) => {
                         self.tools_expanded = !self.tools_expanded;
@@ -10376,7 +10414,9 @@ impl Model for PiFtuiModel {
             | PiFtuiMsg::Remote(_)
             | PiFtuiMsg::Edited { .. }
             | PiFtuiMsg::TerminalFailed(_)
-            | PiFtuiMsg::PastedImage { .. } => LoopPhase::Input,
+            | PiFtuiMsg::ImagePasteFinished { .. } => LoopPhase::Input,
+            #[cfg(test)]
+            PiFtuiMsg::PastedImage { .. } => LoopPhase::Input,
             PiFtuiMsg::Agent(_)
             | PiFtuiMsg::Goal(_)
             | PiFtuiMsg::Browser(_)
@@ -10450,11 +10490,19 @@ impl Model for PiFtuiModel {
                 }
                 Cmd::quit()
             }
+            #[cfg(test)]
             PiFtuiMsg::PastedImage {
                 request_id,
                 reference,
             } => {
                 self.complete_image_paste(request_id, reference);
+                Cmd::none()
+            }
+            PiFtuiMsg::ImagePasteFinished {
+                request_id,
+                outcome,
+            } => {
+                self.complete_image_paste_file(request_id, outcome);
                 Cmd::none()
             }
             PiFtuiMsg::Agent(agent) => self.handle_agent(agent),
@@ -19220,6 +19268,94 @@ mod tests {
                     .any(|record| matches!(record, CmdRecord::Task))
             );
         }
+    }
+
+    fn failing_clipboard_reader() -> Result<PastedImageFile, ClipboardImageError> {
+        Err(ClipboardImageError::Failed(String::from(
+            "wl-paste is not installed",
+        )))
+    }
+
+    #[test]
+    fn ctrl_v_shows_the_reason_and_keeps_the_draft() {
+        let (_tx, mut model) = new_model();
+        model.input.set_text("first draft");
+        model.image_reader = failing_clipboard_reader;
+        let mut sim = ProgramSimulator::new(
+            model.with_keybindings(keybindings_from_json(r#"{"pasteImage": ["f6"]}"#)),
+        );
+        sim.init();
+
+        sim.inject_event(key(KeyCode::F(6), Modifiers::empty()));
+
+        assert_eq!(sim.model().input.text(), "first draft");
+        assert_eq!(
+            sim.model().error_banner.as_deref(),
+            Some("Could not paste the clipboard image: wl-paste is not installed")
+        );
+        assert!(sim.model().pending_image_pastes.is_empty());
+    }
+
+    fn saved_clipboard_reader() -> Result<PastedImageFile, ClipboardImageError> {
+        let (_file, path) = tempfile::Builder::new()
+            .prefix("pi-paste-")
+            .suffix(".png")
+            .tempfile()
+            .expect("temp file")
+            .keep()
+            .expect("kept file");
+        Ok(PastedImageFile::new(path))
+    }
+
+    #[test]
+    fn image_paste_does_not_block_typing() {
+        let (_tx, mut model) = new_model();
+        model.input.set_text("draft ");
+        model.image_reader = saved_clipboard_reader;
+        let mut model = model.with_keybindings(keybindings_from_json(r#"{"pasteImage": ["f6"]}"#));
+
+        // The read is a background task: the loop is free until it ends.
+        let command = model.update(PiFtuiMsg::Term(key(KeyCode::F(6), Modifiers::empty())));
+        let Cmd::Task(_, read) = command else {
+            panic!("the clipboard read must run off the loop thread");
+        };
+        assert_eq!(model.input.text(), "draft ");
+        let _ = model.update(PiFtuiMsg::Term(key(KeyCode::Char('x'), Modifiers::empty())));
+        assert_eq!(model.input.text(), "draft x");
+
+        let _ = model.update(read());
+
+        let text = model.input.text();
+        let path = text
+            .strip_prefix("draft x@")
+            .and_then(|rest| rest.strip_suffix(".png "))
+            .map(|stem| format!("{stem}.png"))
+            .unwrap_or_else(|| panic!("unexpected draft: {text:?}"));
+        assert!(std::path::Path::new(&path).exists(), "kept for sending");
+        std::fs::remove_file(path).expect("clean up");
+    }
+
+    #[test]
+    fn a_stale_image_paste_leaves_no_file() {
+        let (_tx, mut model) = new_model();
+        model.input.set_text("draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let request_id = sim.model_mut().begin_image_paste().expect("admitted paste");
+        // Clearing the draft makes the request stale.
+        sim.inject_event(key(KeyCode::Char('c'), Modifiers::CTRL));
+        assert_eq!(sim.model().input.text(), "");
+        let file = saved_clipboard_reader().expect("saved file");
+        let path = file.reference().trim_start_matches('@').to_string();
+        assert!(std::path::Path::new(&path).exists());
+
+        sim.send(PiFtuiMsg::ImagePasteFinished {
+            request_id,
+            outcome: Ok(file),
+        });
+
+        assert_eq!(sim.model().input.text(), "");
+        assert!(!std::path::Path::new(&path).exists(), "stale file removed");
     }
 
     #[test]

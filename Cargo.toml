@@ -291,7 +291,8 @@ glamour = { package = "charmed-glamour", version = "0.2.4", optional = true }
 # interactive render code, so they are gated with the rest of the TUI stack.
 unicode-width = { version = "0.2", optional = true }
 textwrap = { version = "0.16", optional = true }
-arboard = { version = "3.6.1", optional = true }
+# wayland-data-control: read the clipboard of a Wayland session without X11.
+arboard = { version = "3.6.1", features = ["wayland-data-control"], optional = true }
 
 # Default FrankenTUI stack (bd-cv653.9.1); --classic selects charmed_rust.
 # 0.9.0 includes the styled WordChar progress fix needed by GH #255:

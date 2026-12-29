@@ -100,8 +100,6 @@ pub(crate) use self::agent::extension_commands_for_catalog;
 /// both; see the function's own note.
 pub(crate) use self::commands::copy_text_to_clipboard;
 pub(crate) use self::commands::resolve_model_selector;
-#[cfg(feature = "ftui")]
-pub(crate) use self::commands::windows_clipboard_images_use_powershell;
 pub use self::commands::{
     SlashCommand, model_entry_matches, parse_scoped_model_patterns, resolve_scoped_model_entries,
     strip_thinking_level_suffix,
@@ -2805,12 +2803,61 @@ fn read_jj_change(cwd: &Path) -> Option<String> {
     Some(format!("jj:{line}"))
 }
 
-/// Save the clipboard's image as a temporary PNG and return an `@file`
-/// reference to it for the editor, as ctrl+v does on the classic stack.
-/// `None` when the clipboard holds no image (or clipboard support is off).
-pub(crate) fn paste_clipboard_image_ref() -> Option<String> {
-    let path = PiApp::paste_image_from_clipboard()?;
-    Some(format_file_ref(&path.display().to_string()))
+/// Why a clipboard image could not be pasted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardImageError {
+    /// The clipboard holds no image.
+    NoImage,
+    /// The read failed; the text says why.
+    Failed(String),
+}
+
+impl ClipboardImageError {
+    /// One line for the status line or the error banner.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NoImage => String::from("No image on the clipboard to paste."),
+            Self::Failed(reason) => format!("Could not paste the clipboard image: {reason}"),
+        }
+    }
+}
+
+/// A saved clipboard PNG. It is deleted when dropped unless `keep` ran, so a
+/// result nobody takes (UI closed, other draft) leaves no file behind.
+#[derive(Debug)]
+pub struct PastedImageFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PastedImageFile {
+    pub(crate) const fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    /// The `@file` reference for the editor.
+    pub(crate) fn reference(&self) -> String {
+        format_file_ref(&self.path.display().to_string())
+    }
+
+    /// The draft took the reference; the file stays for sending.
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PastedImageFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Save the clipboard's image as a temporary PNG, as ctrl+v does on the
+/// classic stack. The error says why there is none.
+pub(crate) fn paste_clipboard_image() -> Result<PastedImageFile, ClipboardImageError> {
+    PiApp::paste_image_from_clipboard().map(PastedImageFile::new)
 }
 
 /// What to show for a model (gh #214): its models.json `name` when one is set

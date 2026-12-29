@@ -289,56 +289,33 @@ impl PiApp {
         self.input.insert_string(&insert_text);
     }
 
-    #[allow(clippy::missing_const_for_fn)]
-    pub(super) fn paste_image_from_clipboard() -> Option<PathBuf> {
+    pub(super) fn paste_image_from_clipboard() -> Result<PathBuf, ClipboardImageError> {
         if super::commands::windows_clipboard_images_use_powershell()
             && let Some(path) = paste_image_via_powershell()
         {
-            return Some(path);
+            return Ok(path);
         }
 
-        #[cfg(all(feature = "clipboard", feature = "image-resize"))]
-        {
-            use image::ImageEncoder;
-
-            let mut clipboard = ArboardClipboard::new().ok()?;
-            let image = clipboard.get_image().ok()?;
-
-            let width = u32::try_from(image.width).ok()?;
-            let height = u32::try_from(image.height).ok()?;
-            let bytes = image.bytes.into_owned();
-            let width_usize = usize::try_from(width).ok()?;
-            let height_usize = usize::try_from(height).ok()?;
-            let expected = width_usize.checked_mul(height_usize)?.checked_mul(4)?;
-            if bytes.len() != expected {
-                return None;
-            }
-
-            // Under the agent dir, not the system temp dir: `@file` reading
-            // is confined to the cwd and the agent dir, so a pasted image
-            // saved to /tmp could never be attached.
-            let dir = crate::config::Config::global_dir().join("pastes");
-            std::fs::create_dir_all(&dir).ok()?;
-            let mut temp_file = tempfile::Builder::new()
-                .prefix("pi-paste-")
-                .suffix(".png")
-                .tempfile_in(&dir)
-                .ok()?;
-            let encoder = image::codecs::png::PngEncoder::new(&mut temp_file);
-            if encoder
-                .write_image(&bytes, width, height, image::ExtendedColorType::Rgba8)
-                .is_err()
-            {
-                return None;
-            }
-            let (_file, path) = temp_file.keep().ok()?;
-            Some(path)
+        // Under the agent dir, not the system temp dir: `@file` reading
+        // is confined to the cwd and the agent dir, so a pasted image
+        // saved to /tmp could never be attached.
+        let dir = crate::config::Config::global_dir().join("pastes");
+        let error = match paste_image_via_arboard(&dir) {
+            Ok(path) => return Ok(path),
+            Err(error) => error,
+        };
+        // Without the data-control protocol arboard reads the X11 clipboard
+        // and can say "no image" while the Wayland one holds a picture, so
+        // `wl-paste` is asked after any arboard error.
+        if wayland_in_use() {
+            let second = std::fs::create_dir_all(&dir)
+                .map_err(|error| {
+                    ClipboardImageError::Failed(format!("cannot create the paste folder: {error}"))
+                })
+                .and_then(|()| wl_paste_png(Path::new("wl-paste"), &dir, WL_PASTE_TIMEOUT));
+            return merge_wl_paste_result(error, second);
         }
-
-        #[cfg(not(all(feature = "clipboard", feature = "image-resize")))]
-        {
-            None
-        }
+        Err(error)
     }
 
     /// Open external editor with current input text.
@@ -749,9 +726,12 @@ impl PiApp {
                 None
             }
             AppAction::PasteImage => {
-                if let Some(path) = Self::paste_image_from_clipboard() {
-                    self.insert_file_ref_path(&path);
-                    self.status_message = Some("Image attached".to_string());
+                match Self::paste_image_from_clipboard() {
+                    Ok(path) => {
+                        self.insert_file_ref_path(&path);
+                        self.status_message = Some("Image attached".to_string());
+                    }
+                    Err(error) => self.status_message = Some(error.message()),
                 }
                 None
             }
@@ -1237,57 +1217,207 @@ fn paste_image_via_powershell() -> Option<PathBuf> {
     capture_clipboard_png(&mut command, &dir, std::time::Duration::from_secs(10))
 }
 
+const WL_PASTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// True in a Wayland session on a platform where `wl-paste` can exist.
+fn wayland_in_use() -> bool {
+    cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(all(feature = "clipboard", feature = "image-resize"))]
+fn arboard_error(error: &arboard::Error) -> ClipboardImageError {
+    match error {
+        arboard::Error::ContentNotAvailable => ClipboardImageError::NoImage,
+        other => ClipboardImageError::Failed(first_error_line(other.to_string().as_bytes())),
+    }
+}
+
+#[cfg(all(feature = "clipboard", feature = "image-resize"))]
+fn paste_image_via_arboard(dir: &Path) -> Result<PathBuf, ClipboardImageError> {
+    use image::ImageEncoder;
+
+    let failed = |what: &str, error: &dyn std::fmt::Display| {
+        ClipboardImageError::Failed(format!("{what}: {error}"))
+    };
+    let mut clipboard = ArboardClipboard::new().map_err(|error| arboard_error(&error))?;
+    let image = clipboard
+        .get_image()
+        .map_err(|error| arboard_error(&error))?;
+    let malformed =
+        || ClipboardImageError::Failed(String::from("the clipboard image is malformed"));
+    let width = u32::try_from(image.width).map_err(|_| malformed())?;
+    let height = u32::try_from(image.height).map_err(|_| malformed())?;
+    let bytes = image.bytes.into_owned();
+    let expected = image
+        .width
+        .checked_mul(image.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(malformed)?;
+    if bytes.len() != expected {
+        return Err(malformed());
+    }
+
+    std::fs::create_dir_all(dir).map_err(|error| failed("cannot create the paste folder", &error))?;
+    let mut temp_file = tempfile::Builder::new()
+        .prefix("pi-paste-")
+        .suffix(".png")
+        .tempfile_in(dir)
+        .map_err(|error| failed("cannot create a temporary file", &error))?;
+    image::codecs::png::PngEncoder::new(&mut temp_file)
+        .write_image(&bytes, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| failed("cannot encode the image", &error))?;
+    let (_file, path) = temp_file
+        .keep()
+        .map_err(|error| failed("cannot keep the image file", &error))?;
+    Ok(path)
+}
+
+#[cfg(not(all(feature = "clipboard", feature = "image-resize")))]
+fn paste_image_via_arboard(_dir: &Path) -> Result<PathBuf, ClipboardImageError> {
+    Err(ClipboardImageError::Failed(String::from(
+        "this build has no clipboard image support",
+    )))
+}
+
+/// Run `wl-paste` for a PNG; the Wayland fallback when arboard fails.
+fn wl_paste_png(
+    program: &Path,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<PathBuf, ClipboardImageError> {
+    let mut command = std::process::Command::new(program);
+    command.args(["--type", "image/png", "--no-newline"]);
+    capture_clipboard_png_checked(&mut command, dir, timeout)
+}
+
 fn capture_clipboard_png(
     command: &mut std::process::Command,
     dir: &Path,
     timeout: std::time::Duration,
 ) -> Option<PathBuf> {
+    capture_clipboard_png_checked(command, dir, timeout).ok()
+}
+
+/// Merge the arboard error and the `wl-paste` result: an image wins, "no
+/// image" from either is final, and two failures are told in one line.
+fn merge_wl_paste_result(
+    first: ClipboardImageError,
+    second: Result<PathBuf, ClipboardImageError>,
+) -> Result<PathBuf, ClipboardImageError> {
+    match (first, second) {
+        (_, Ok(path)) => Ok(path),
+        (ClipboardImageError::NoImage, _) | (_, Err(ClipboardImageError::NoImage)) => {
+            Err(ClipboardImageError::NoImage)
+        }
+        (ClipboardImageError::Failed(first), Err(ClipboardImageError::Failed(second))) => Err(
+            ClipboardImageError::Failed(format!("arboard: {first}; wl-paste: {second}")),
+        ),
+    }
+}
+
+/// First line of the helper's error output, printable and short.
+fn first_error_line(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+    let clean: String = line.chars().filter(|c| !c.is_control()).collect();
+    clean.trim().chars().take(200).collect()
+}
+
+fn capture_clipboard_png_checked(
+    command: &mut std::process::Command,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<PathBuf, ClipboardImageError> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    let failed = |reason: String| ClipboardImageError::Failed(reason);
+    let io_failed = |what: &'static str| {
+        move |error: std::io::Error| ClipboardImageError::Failed(format!("{what}: {error}"))
+    };
+    let name = Path::new(command.get_program())
+        .file_name()
+        .map_or_else(
+            || String::from("clipboard helper"),
+            |name| name.to_string_lossy().into_owned(),
+        );
     let mut png = tempfile::Builder::new()
         .prefix("pi-paste-")
         .suffix(".png")
         .tempfile_in(dir)
-        .ok()?;
+        .map_err(io_failed("cannot create a temporary file"))?;
+    // Unnamed, so no error log is left behind on any path.
+    let mut stderr = tempfile::tempfile_in(dir).map_err(io_failed("cannot create a log file"))?;
     command
         .stdin(Stdio::null())
-        .stdout(png.reopen().ok()?)
-        .stderr(Stdio::null());
+        .stdout(png.reopen().map_err(io_failed("cannot open the image file"))?)
+        .stderr(stderr.try_clone().map_err(io_failed("cannot open the log file"))?);
     crate::tools::isolate_command_process_group(command);
-    let child = crate::tools::spawn_command_with_job_discipline(command).ok()?;
+    let child = crate::tools::spawn_command_with_job_discipline(command).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            failed(format!("{name} is not installed"))
+        } else {
+            failed(format!("cannot start {name}: {error}"))
+        }
+    })?;
     let mut child =
         crate::tools::ProcessGuard::new(child, crate::tools::ProcessCleanupMode::ProcessGroupTree);
     let started = Instant::now();
-    while child.try_wait_child().ok()?.is_none() {
+    while child
+        .try_wait_child()
+        .map_err(io_failed("cannot wait for the helper"))?
+        .is_none()
+    {
         if started.elapsed() >= timeout {
             let _ = child.terminate_and_wait();
-            return None;
+            return Err(failed(format!("{name} timed out")));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     // Retire any descendants still holding the writable output before
     // validating or handing its path to the composer.
-    if !child.terminate_and_wait().ok()?.success() {
-        return None;
+    let status = child
+        .terminate_and_wait()
+        .map_err(io_failed("cannot wait for the helper"))?;
+    if !status.success() {
+        let mut raw = Vec::new();
+        let _ = stderr.seek(SeekFrom::Start(0));
+        let _ = stderr.take(4096).read_to_end(&mut raw);
+        let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        if lower.contains("no suitable type of content copied")
+            || lower.contains("nothing is copied")
+            || lower.contains("is not available as requested type")
+        {
+            return Err(ClipboardImageError::NoImage);
+        }
+        let line = first_error_line(&raw);
+        return Err(failed(if line.is_empty() {
+            format!("{name} failed ({status})")
+        } else {
+            line
+        }));
     }
+    let not_png = || failed(format!("{name} did not return a PNG image"));
     let file = png.as_file_mut();
     let mut header = [0_u8; 33];
-    file.read_exact(&mut header).ok()?;
+    file.read_exact(&mut header).map_err(|_| not_png())?;
     if !header.starts_with(b"\x89PNG\r\n\x1a\n")
         || crate::terminal_images::image_dimensions(&header).is_none()
     {
-        return None;
+        return Err(not_png());
     }
     let mut end = [0_u8; 12];
-    file.seek(SeekFrom::End(-12)).ok()?;
-    file.read_exact(&mut end).ok()?;
+    file.seek(SeekFrom::End(-12)).map_err(|_| not_png())?;
+    file.read_exact(&mut end).map_err(|_| not_png())?;
     if end != *b"\0\0\0\0IEND\xaeB\x60\x82" {
-        return None;
+        return Err(not_png());
     }
-    let (_file, path) = png.keep().ok()?;
-    Some(path)
+    let (_file, path) = png
+        .keep()
+        .map_err(|error| failed(format!("cannot keep the image file: {error}")))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -1746,6 +1876,139 @@ mod tests {
         let path = super::capture_clipboard_png(&mut command, &dir, timeout).unwrap();
         assert_eq!(path.parent(), Some(dir.as_path()));
         assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+
+    /// A stand-in for `wl-paste`: the tests never touch a real clipboard.
+    #[cfg(unix)]
+    fn fake_wl_paste(dir: &Path, body: &str) -> PathBuf {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join("wl-paste");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "#!/bin/sh\n{body}").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[cfg(unix)]
+    #[test]
+    fn wl_paste_png_becomes_a_private_file() {
+        use base64::Engine as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(ONE_PIXEL_PNG)
+            .unwrap();
+        let source = temp.path().join("source.png");
+        std::fs::write(&source, &png).unwrap();
+        let tool = fake_wl_paste(temp.path(), &format!("cat '{}'", source.display()));
+        let dir = temp.path().join("pastes");
+        std::fs::create_dir(&dir).unwrap();
+
+        let path = super::wl_paste_png(&tool, &dir, std::time::Duration::from_secs(5))
+            .expect("png from the fake tool");
+
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wl_paste_without_an_image_says_no_image() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("pastes");
+        std::fs::create_dir(&dir).unwrap();
+        for message in [
+            "No suitable type of content copied",
+            "Nothing is copied",
+            "Clipboard content is not available as requested type \"image/png\"",
+        ] {
+            let tool = fake_wl_paste(temp.path(), &format!("echo '{message}' >&2; exit 1"));
+            let result = super::wl_paste_png(&tool, &dir, std::time::Duration::from_secs(5));
+            assert_eq!(result, Err(ClipboardImageError::NoImage), "{message}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_clipboard_read_names_the_reason() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("pastes");
+        std::fs::create_dir(&dir).unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        let reason = |body: &str| {
+            let tool = fake_wl_paste(temp.path(), body);
+            match super::wl_paste_png(&tool, &dir, timeout) {
+                Err(ClipboardImageError::Failed(reason)) => reason,
+                other => panic!("expected a failure, got {other:?}"),
+            }
+        };
+
+        // First line only, without control characters.
+        let text = reason("printf 'Failed to connect \\033[31mto Wayland\\nsecond line\\n' >&2; exit 1");
+        assert_eq!(text, "Failed to connect [31mto Wayland");
+        assert!(reason("exit 3").starts_with("wl-paste failed"));
+
+        let missing = temp.path().join("absent").join("wl-paste");
+        let result = super::wl_paste_png(&missing, &dir, timeout);
+        let Err(ClipboardImageError::Failed(text)) = result else {
+            panic!("expected a failure, got {result:?}");
+        };
+        assert_eq!(text, "wl-paste is not installed");
+
+        // When both readers fail, one line names both reasons.
+        let both = super::merge_wl_paste_result(
+            ClipboardImageError::Failed(String::from("no display")),
+            Err(ClipboardImageError::Failed(String::from("wl-paste is not installed"))),
+        );
+        assert_eq!(
+            both,
+            Err(ClipboardImageError::Failed(String::from(
+                "arboard: no display; wl-paste: wl-paste is not installed"
+            )))
+        );
+        let none = super::merge_wl_paste_result(
+            ClipboardImageError::Failed(String::from("no display")),
+            Err(ClipboardImageError::NoImage),
+        );
+        assert_eq!(none, Err(ClipboardImageError::NoImage));
+        // Either side saying "no image" is final, even next to a failure.
+        let none = super::merge_wl_paste_result(
+            ClipboardImageError::NoImage,
+            Err(ClipboardImageError::Failed(String::from("wl-paste is not installed"))),
+        );
+        assert_eq!(none, Err(ClipboardImageError::NoImage));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_wl_paste_is_stopped() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().join("pastes");
+        std::fs::create_dir(&dir).unwrap();
+        let tool = fake_wl_paste(temp.path(), "exec sleep 60");
+
+        let started = std::time::Instant::now();
+        let result = super::wl_paste_png(&tool, &dir, std::time::Duration::from_millis(200));
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(
+            result,
+            Err(ClipboardImageError::Failed(String::from("wl-paste timed out")))
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[cfg(windows)]
