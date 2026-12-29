@@ -183,6 +183,28 @@ persistent optional-tool switches. Classic toggles also persist immediately and
 apply when a new session is constructed; they do not hot-swap the running tool
 registry.
 
+## Light and Dark Theme
+
+Pi follows the light or dark theme of your terminal while it runs. This works
+when the `theme` setting is `system`, `auto`, `light/dark` or not set.
+
+- Pi asks the terminal for its theme at the start and listens for changes
+  (terminal mode 2031, `CSI ? 2031 h` and `CSI ? 996 n`). This works through
+  SSH too. Ghostty and other terminals that support the mode send the change.
+- When the theme changes, the colors change at once. Pi writes no chat line,
+  does not scroll and does not save a setting. This also works while an answer
+  runs.
+- `COLORFGBG` stays the first guess for terminals that do not answer.
+- On a light theme, Pi uses a second, fixed set of darker colors for text, markdown,
+  code and the usage meters, and no dim text, so that all text can be read on white.
+  Markdown tables get light backgrounds.
+  The colors that a theme file defines come from the theme.
+- `/theme` lists `system` first. Choosing it follows the terminal and saves
+  `system`. Choosing a named theme, `--theme <name>` or an extension that sets
+  a theme stops the following. `/theme auto` starts it again.
+- Pi switches the mode off at exit, before Ctrl+Z and before the external
+  editor, and on again after them.
+
 ## Message Queue
 
 When Pi is busy generating a response or running tools, you can still type.

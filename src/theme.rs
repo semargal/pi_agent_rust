@@ -154,14 +154,63 @@ pub fn classify_colorfgbg(value: Option<&str>) -> TerminalBackground {
         })
 }
 
-/// Detect the terminal background from the `COLORFGBG` environment variable.
+/// Decide the background: the last terminal report wins, `COLORFGBG` is the
+/// guess for terminals that never report.
+#[must_use]
+pub fn background_from(
+    report: Option<TerminalBackground>,
+    colorfgbg: Option<&str>,
+) -> TerminalBackground {
+    report.unwrap_or_else(|| classify_colorfgbg(colorfgbg))
+}
+
+/// The color scheme the terminal reported last (mode 2031), if any.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn reported_background() -> Option<TerminalBackground> {
+    crossterm::event::color_scheme_report().map(|report| background_of(report.scheme))
+}
+
+/// No terminal driver, so no reports.
+#[cfg(not(feature = "tui"))]
+#[must_use]
+pub const fn reported_background() -> Option<TerminalBackground> {
+    None
+}
+
+/// A terminal color scheme as a background.
+#[cfg(feature = "tui")]
+#[must_use]
+pub const fn background_of(scheme: crossterm::event::ColorScheme) -> TerminalBackground {
+    match scheme {
+        crossterm::event::ColorScheme::Dark => TerminalBackground::Dark,
+        crossterm::event::ColorScheme::Light => TerminalBackground::Light,
+    }
+}
+
+/// Does this theme spec follow the system? True for no spec, an empty one,
+/// `auto`, `system` and `light/dark`. One list for `resolve` and `resolve_spec`.
+#[must_use]
+pub fn spec_follows_system(spec: Option<&str>) -> bool {
+    let spec = spec.map_or("", str::trim);
+    spec.is_empty()
+        || spec.eq_ignore_ascii_case("auto")
+        || spec.eq_ignore_ascii_case("system")
+        || spec.eq_ignore_ascii_case("light/dark")
+}
+
+/// Detect the terminal background: the last terminal report first, then the
+/// `COLORFGBG` environment variable.
 ///
 /// This is intentionally passive (no OSC/tty queries, which can hang or
-/// raise SIGTTIN in background processes). Defaults to dark when the
-/// variable is missing or unparseable.
+/// raise SIGTTIN in background processes). Defaults to dark when nothing
+/// is known.
 #[must_use]
 pub fn detect_terminal_background() -> TerminalBackground {
-    classify_colorfgbg(std::env::var("COLORFGBG").ok().as_deref())
+    background_from(
+        reported_background(),
+        std::env::var("COLORFGBG").ok().as_deref(),
+    )
 }
 
 /// Explicit roots for theme discovery.
@@ -234,10 +283,7 @@ impl Theme {
         if spec.eq_ignore_ascii_case("solarized") {
             return Ok(Self::solarized());
         }
-        if spec.eq_ignore_ascii_case("light/dark")
-            || spec.eq_ignore_ascii_case("auto")
-            || spec.eq_ignore_ascii_case("system")
-        {
+        if spec_follows_system(Some(spec)) {
             return Ok(Self::detected());
         }
 
@@ -499,9 +545,9 @@ impl Theme {
                 background: "#ffffff".to_string(),
                 accent: "#0066bf".to_string(),
                 success: "#2e8b57".to_string(),
-                warning: "#b36200".to_string(),
+                warning: "#985300".to_string(),
                 error: "#c62828".to_string(),
-                muted: "#7a7a7a".to_string(),
+                muted: "#666666".to_string(),
             },
             syntax: SyntaxColors {
                 keyword: "#0000ff".to_string(),
@@ -786,6 +832,34 @@ mod tests {
         };
         let themes = Theme::discover_themes_with_roots(&roots);
         assert_eq!(themes.len(), 2);
+    }
+
+    #[test]
+    fn the_last_report_wins_over_colorfgbg() {
+        use TerminalBackground::{Dark, Light};
+        // A report beats a contrary COLORFGBG, in both directions.
+        assert_eq!(background_from(Some(Light), Some("15;0")), Light);
+        assert_eq!(background_from(Some(Dark), Some("0;15")), Dark);
+        // Without a report COLORFGBG counts, and dark is the last guess.
+        assert_eq!(background_from(None, Some("0;15")), Light);
+        assert_eq!(background_from(None, None), Dark);
+    }
+
+    #[test]
+    fn only_auto_specs_follow_the_system() {
+        for spec in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("auto"),
+            Some("System"),
+            Some("light/dark"),
+        ] {
+            assert!(spec_follows_system(spec), "{spec:?}");
+        }
+        for spec in ["dark", "light", "solarized", "ocean", "./theme.json"] {
+            assert!(!spec_follows_system(Some(spec)), "{spec}");
+        }
     }
 
     #[test]

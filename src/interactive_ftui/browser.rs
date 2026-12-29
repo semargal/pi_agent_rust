@@ -538,9 +538,12 @@ impl PiFtuiModel {
         Paragraph::new(Text::from_lines(
             rows.into_iter().skip(offset).take(visible),
         ))
+        .style(self.palette.base())
         .render(Rect::new(0, 1, width, height.saturating_sub(2)), frame);
         if height > 1 {
-            Paragraph::new(footer).render(Rect::new(0, height - 1, width, 1), frame);
+            Paragraph::new(footer)
+                .style(self.palette.base())
+                .render(Rect::new(0, height - 1, width, 1), frame);
         }
         true
     }

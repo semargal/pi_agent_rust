@@ -773,6 +773,13 @@ impl TextArea {
         self
     }
 
+    /// Set the style of the placeholder text (builder).
+    #[must_use]
+    pub const fn with_placeholder_style(mut self, style: Style) -> Self {
+        self.placeholder_style = style;
+        self
+    }
+
     /// Set cursor line highlight style (builder).
     #[must_use]
     pub const fn with_cursor_line_style(mut self, style: Style) -> Self {

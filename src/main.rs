@@ -3015,6 +3015,7 @@ async fn run(
             ftui_models,
             ftui_sessions,
             pi::interactive_ftui::FtuiSettings {
+                theme_follows_system: pi::theme::spec_follows_system(config.theme.as_deref()),
                 first_start,
                 web_remote: cli.web_companion.take(),
                 web_remote_mode: cli.web_remote_mode,

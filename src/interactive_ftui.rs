@@ -70,6 +70,7 @@ use crate::web_remote::{WebRemoteBridge, WebRemoteEvent, WebRemoteInput};
 use std::collections::{HashMap, VecDeque};
 
 mod browser;
+mod colors;
 mod console_input;
 mod goal_control;
 mod helix;
@@ -123,6 +124,9 @@ pub enum PiFtuiMsg {
     /// Terminal ownership could not be recovered after an editor handoff.
     /// Exit through normal cleanup instead of polling a cooked console.
     TerminalFailed(String),
+    /// The terminal reported its light/dark scheme (mode 2031). The model
+    /// follows it only while the theme is `auto`.
+    SystemTheme(crate::theme::TerminalBackground),
     /// Test-only: a clipboard image request finished with a plain reference.
     /// Only the still-live request may insert it into its owning draft.
     #[cfg(test)]
@@ -181,6 +185,88 @@ const AGENT_EVENT_POLL: Duration = Duration::from_millis(50);
 
 const WEB_REMOTE_SUB_ID: SubId = 0x5049_5754; // "PIWT"
 const REMOTE_DRAFT_LIMIT: usize = 16 * 1024;
+
+/// Switch theme reports on and ask once for the current scheme.
+const THEME_REPORTS_ON: &str = "\x1b[?2031h\x1b[?996n";
+/// Switch theme reports off. Written before raw mode ends, so a late report
+/// never reaches the shell.
+const THEME_REPORTS_OFF: &str = "\x1b[?2031l";
+
+/// The scheme of a report that is new since `last`, if any. A report with an
+/// unchanged counter is not new, so the UI is not woken for it.
+fn next_system_theme(
+    last: &mut u32,
+    report: Option<crossterm::event::ColorSchemeReport>,
+) -> Option<crate::theme::TerminalBackground> {
+    let report = report?;
+    if report.count == *last {
+        return None;
+    }
+    *last = report.count;
+    Some(crate::theme::background_of(report.scheme))
+}
+
+const SYSTEM_THEME_SUB_ID: SubId = 0x5049_5448; // "PITH"
+/// How often the subscription looks at the report counter. It is a cheap
+/// atomic read; the UI is woken only for a new report.
+const SYSTEM_THEME_POLL: Duration = Duration::from_millis(200);
+
+/// Turns the terminal's theme reports into messages. It runs only while the
+/// theme follows the system.
+struct SystemThemeSubscription;
+
+impl Subscription<PiFtuiMsg> for SystemThemeSubscription {
+    fn id(&self) -> SubId {
+        SYSTEM_THEME_SUB_ID
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run(&self, sender: SubscriptionSender<PiFtuiMsg>, stop: StopSignal) {
+        // Counter 0 is "no report yet": a report that came earlier, while a
+        // named theme was on, is picked up at once.
+        let mut last = 0;
+        while !stop.is_stopped() {
+            if let Some(background) =
+                next_system_theme(&mut last, crossterm::event::color_scheme_report())
+                && sender.send(PiFtuiMsg::SystemTheme(background)).is_err()
+            {
+                break;
+            }
+            if stop.wait_timeout(SYSTEM_THEME_POLL) {
+                break;
+            }
+        }
+    }
+}
+
+/// Switches the theme reports off when the model is dropped, for the exits
+/// that skip `on_shutdown` (a panic). Off after the raw mode ended is late
+/// but harmless; the start script also sends it.
+#[derive(Debug, Default)]
+struct ThemeReportsGuard {
+    armed: bool,
+}
+
+impl Drop for ThemeReportsGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            write_terminal_codes(THEME_REPORTS_OFF);
+        }
+    }
+}
+
+/// Write control codes to the terminal. Tests record them instead.
+fn write_terminal_codes(codes: &str) {
+    #[cfg(not(test))]
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(codes.as_bytes());
+        let _ = out.flush();
+    }
+    #[cfg(test)]
+    let _ = codes;
+}
 
 struct WebRemoteSubscription(WebRemoteBridge);
 
@@ -618,17 +704,20 @@ fn drain_agent_events(
 /// them. Disabling a feature that was never enabled is ignored by the
 /// terminal, which keeps this robust against capability probing.
 ///
-/// The stop itself is `raise(SIGTSTP)` with the signal at its default
-/// disposition: the whole process freezes inside this call and execution
-/// continues on SIGCONT (`fg`). Between the restore writes and the raise
-/// there is a sub-tick window in which a render could theoretically fire;
+/// The stop itself is the default SIGTSTP action, run directly with
+/// `emulate_default_handler`: the whole process freezes inside this call and
+/// execution continues on SIGCONT (`fg`). A plain `raise(SIGTSTP)` is wrong
+/// here: the UI library (ftui-core job control) catches SIGTSTP, so the call
+/// returned at once and the library stopped the process a second time, after
+/// our restore had switched the theme reports on again. Between the restore
+/// writes and the stop there is a sub-tick window in which a render could theoretically fire;
 /// the model freezes spinner ticks while suspending so pending frames stay
 /// byte-identical and the diff engine emits nothing.
 #[cfg(unix)]
 fn perform_terminal_suspend(alt_screen: bool, mouse: bool) -> std::io::Result<(u16, u16)> {
     suspend_terminal_with(
         || release_terminal(alt_screen),
-        || signal_hook::low_level::raise(signal_hook::consts::signal::SIGTSTP),
+        || signal_hook::low_level::emulate_default_handler(signal_hook::consts::signal::SIGTSTP),
         || reacquire_terminal(alt_screen, mouse),
     )
 }
@@ -656,12 +745,26 @@ fn suspend_terminal_with(
 /// Hand the terminal back in shell-safe cooked state (suspend, external
 /// editor). Undone by [`reacquire_terminal`].
 fn release_terminal(alt_screen: bool) -> std::io::Result<()> {
-    release_terminal_with(
+    release_for_handoff(
         &mut std::io::stdout(),
         alt_screen,
         crossterm::terminal::disable_raw_mode,
         console_input::suspend,
     )
+}
+
+/// [`release_terminal_with`], after the theme reports are switched off. Off
+/// comes first: a report after raw mode ends would reach the shell.
+fn release_for_handoff(
+    out: &mut impl std::io::Write,
+    alt_screen: bool,
+    disable_raw: impl FnOnce() -> std::io::Result<()>,
+    suspend_input: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // A failed write is no reason to keep raw mode.
+    let _ = out.write_all(THEME_REPORTS_OFF.as_bytes());
+    let _ = out.flush();
+    release_terminal_with(out, alt_screen, disable_raw, suspend_input)
 }
 
 fn release_terminal_with(
@@ -688,7 +791,7 @@ fn release_terminal_with(
 /// Take the terminal back after [`release_terminal`]; returns its size so the
 /// caller can feed a full repaint.
 fn reacquire_terminal(alt_screen: bool, mouse: bool) -> std::io::Result<(u16, u16)> {
-    reacquire_terminal_with(
+    reacquire_after_handoff(
         &mut std::io::stdout(),
         alt_screen,
         mouse,
@@ -696,6 +799,22 @@ fn reacquire_terminal(alt_screen: bool, mouse: bool) -> std::io::Result<(u16, u1
         console_input::resume,
         crossterm::terminal::size,
     )
+}
+
+/// [`reacquire_terminal_with`], then the theme reports are switched on again
+/// (and the current scheme is asked for, as the theme may have changed).
+fn reacquire_after_handoff(
+    out: &mut impl std::io::Write,
+    alt_screen: bool,
+    mouse: bool,
+    enable_raw: impl FnOnce() -> std::io::Result<()>,
+    resume_input: impl FnOnce() -> std::io::Result<()>,
+    size: impl FnOnce() -> std::io::Result<(u16, u16)>,
+) -> std::io::Result<(u16, u16)> {
+    let size = reacquire_terminal_with(out, alt_screen, mouse, enable_raw, resume_input, size)?;
+    out.write_all(THEME_REPORTS_ON.as_bytes())?;
+    out.flush()?;
+    Ok(size)
 }
 
 fn reacquire_terminal_with(
@@ -872,12 +991,17 @@ impl Subscription<PiFtuiMsg> for AgentEventSubscription {
 /// Converted from pi's [`Theme`](crate::theme::Theme) hex colors so
 /// `pi --ftui` honors the user's configured theme. Colors that fail to parse
 /// fall back to the built-in palette per-field.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FtuiPalette {
     accent: ftui::PackedRgba,
     muted: ftui::PackedRgba,
     error: ftui::PackedRgba,
     warning: ftui::PackedRgba,
+    /// A light theme: the light color scheme and no dim text.
+    light: bool,
+    /// The color of text that has none of its own. The renderer draws such
+    /// text white, which a light ground hides; the dark theme keeps white.
+    text: ftui::PackedRgba,
     /// The model name in the status row.
     model: ftui::PackedRgba,
 }
@@ -889,12 +1013,145 @@ impl Default for FtuiPalette {
             muted: ftui::PackedRgba::rgb(130, 137, 151),
             error: ftui::PackedRgba::rgb(220, 80, 80),
             warning: ftui::PackedRgba::rgb(229, 192, 123),
+            light: false,
+            text: ftui::PackedRgba::WHITE,
             model: ftui::PackedRgba::rgb(0x87, 0xaf, 0xd7),
         }
     }
 }
 
 impl FtuiPalette {
+    /// The fixed colors of the scheme this palette uses.
+    const fn scheme(&self) -> &'static colors::Scheme {
+        if self.light {
+            &colors::LIGHT
+        } else {
+            &colors::DARK
+        }
+    }
+
+    /// The style of plain text: its own color on a light theme, none on a
+    /// dark one (the renderer draws that white).
+    fn base(&self) -> ftui::Style {
+        if self.light {
+            ftui::Style::new().fg(self.text)
+        } else {
+            ftui::Style::new()
+        }
+    }
+
+    /// A line of plain text: unstyled on a dark theme, as before.
+    fn plain_line(&self, text: String) -> ftui::text::Line<'static> {
+        if self.light {
+            ftui::text::Line::styled(text, self.base())
+        } else {
+            ftui::text::Line::raw(text)
+        }
+    }
+
+    /// A span of plain text: unstyled on a dark theme, as before.
+    fn plain_span(&self, text: String) -> ftui::text::Span<'static> {
+        if self.light {
+            ftui::text::Span::styled(text, self.base())
+        } else {
+            ftui::text::Span::raw(text)
+        }
+    }
+
+    /// `color`, dim on a dark theme. Terminals blend dim text into a light
+    /// ground, so the light scheme leaves dim out.
+    fn dim_fg(&self, color: ftui::PackedRgba) -> ftui::Style {
+        self.dimmed(ftui::Style::new().fg(color))
+    }
+
+    fn dimmed(&self, style: ftui::Style) -> ftui::Style {
+        if self.scheme().dim {
+            style.dim()
+        } else {
+            style
+        }
+    }
+
+    /// Secondary text.
+    fn muted_style(&self) -> ftui::Style {
+        self.dim_fg(self.muted)
+    }
+
+    /// The hint text of an empty editor. The dark one is dim and has no
+    /// color, as it always was.
+    fn placeholder_style(&self) -> ftui::Style {
+        if self.light {
+            self.muted_style()
+        } else {
+            ftui::Style::new().dim()
+        }
+    }
+
+    /// An editor with the text and hint styles of this palette.
+    fn style_editor(&self, editor: TextArea) -> TextArea {
+        editor
+            .with_style(self.base())
+            .with_placeholder_style(self.placeholder_style())
+    }
+
+    /// The markdown theme, built once when the palette changes. The dark one
+    /// is the library default; the light one has the light scheme's colors
+    /// and no dim. Tables get light backgrounds from the scheme.
+    fn markdown_theme(&self) -> ftui_extras::markdown::MarkdownTheme {
+        let mut theme = ftui_extras::markdown::MarkdownTheme::default();
+        if !self.light {
+            return theme;
+        }
+        let scheme = self.scheme();
+        let retint = |style: &mut ftui::Style, color: ftui::PackedRgba| {
+            style.fg = Some(color);
+            if let Some(attrs) = style.attrs.as_mut() {
+                attrs.remove(ftui::style::StyleFlags::DIM);
+            }
+        };
+        retint(&mut theme.h1, scheme.h1);
+        retint(&mut theme.h2, scheme.h2);
+        retint(&mut theme.h3, scheme.h3);
+        retint(&mut theme.h4, scheme.h4);
+        retint(&mut theme.h5, scheme.h5);
+        retint(&mut theme.h6, scheme.h6);
+        retint(&mut theme.code_inline, scheme.code_inline);
+        retint(&mut theme.code_block, scheme.code_block);
+        retint(&mut theme.blockquote, scheme.blockquote);
+        retint(&mut theme.link, scheme.link);
+        retint(&mut theme.list_bullet, scheme.list_bullet);
+        retint(&mut theme.horizontal_rule, scheme.rule);
+        retint(&mut theme.task_done, scheme.task_done);
+        retint(&mut theme.task_todo, scheme.task_todo);
+        retint(&mut theme.math_inline, scheme.math_inline);
+        retint(&mut theme.math_block, scheme.math_block);
+        retint(&mut theme.footnote_ref, scheme.footnote_ref);
+        retint(&mut theme.footnote_def, scheme.footnote_def);
+        retint(&mut theme.admonition_note, scheme.note);
+        retint(&mut theme.admonition_tip, scheme.tip);
+        retint(&mut theme.admonition_important, scheme.important);
+        retint(&mut theme.admonition_warning, scheme.warning);
+        retint(&mut theme.admonition_caution, scheme.caution);
+        let base = scheme.table_base_bg;
+        let header = ftui::Style::new()
+            .fg(scheme.table_header_text)
+            .bg(scheme.table_header_bg)
+            .bold();
+        let row = ftui::Style::new().fg(scheme.table_row_text).bg(base);
+        let alternate = ftui::Style::new()
+            .fg(scheme.table_row_text)
+            .bg(scheme.table_alt_bg);
+        let table = &mut theme.table_theme;
+        table.border = ftui::Style::new().fg(scheme.table_border).bg(base);
+        table.divider = ftui::Style::new().fg(scheme.table_divider).bg(base);
+        table.header = header;
+        table.row = row;
+        table.row_alt = alternate;
+        table.row_selected = header;
+        table.row_hover = alternate;
+        theme
+    }
+
     #[must_use]
     pub fn from_theme(theme: &crate::theme::Theme) -> Self {
         let fallback = Self::default();
@@ -907,6 +1164,12 @@ impl FtuiPalette {
             muted: parse(&theme.colors.muted, fallback.muted),
             error: parse(&theme.colors.error, fallback.error),
             warning: parse(&theme.colors.warning, fallback.warning),
+            light: theme.is_light(),
+            text: if theme.is_light() {
+                parse(&theme.colors.foreground, colors::LIGHT.text)
+            } else {
+                colors::DARK.text
+            },
             // Same hue on both grounds; the light one is darker for contrast.
             model: if theme.is_light() {
                 ftui::PackedRgba::rgb(0x2f, 0x6b, 0x9a)
@@ -947,8 +1210,8 @@ impl EntryRole {
     fn style(self, palette: &FtuiPalette) -> ftui::Style {
         match self {
             Self::User => ftui::Style::new().bold().fg(palette.accent),
-            Self::Assistant => ftui::Style::new(),
-            Self::System | Self::Ask | Self::Thinking => ftui::Style::new().dim().fg(palette.muted),
+            Self::Assistant => palette.base(),
+            Self::System | Self::Ask | Self::Thinking => palette.muted_style(),
             Self::Error => ftui::Style::new().bold().fg(palette.error),
         }
     }
@@ -1193,7 +1456,7 @@ fn push_card_block(
     let (glyph, style) = match state {
         CardState::Pending => (
             DOTS[spinner_frame % DOTS.len()],
-            ftui::Style::new().dim().fg(palette.accent),
+            palette.dim_fg(palette.accent),
         ),
         CardState::Ok => ("✓", ftui::Style::new().fg(palette.accent)),
         CardState::Err => ("✗", ftui::Style::new().bold().fg(palette.error)),
@@ -1207,7 +1470,7 @@ fn push_card_block(
     let Some(detail) = detail else {
         return;
     };
-    let dim = |s: String| ftui::text::Span::styled(s, ftui::Style::new().dim().fg(palette.muted));
+    let dim = |s: String| ftui::text::Span::styled(s, palette.muted_style());
     let added_span = |s: String| ftui::text::Span::styled(s, ftui::Style::new().fg(palette.accent));
     let removed_span =
         |s: String| ftui::text::Span::styled(s, ftui::Style::new().fg(palette.error));
@@ -1283,6 +1546,30 @@ fn push_role_block(
     }
     if content.is_empty() {
         lines.push(ftui::text::Line::styled(prefix.to_string(), style));
+    }
+}
+
+/// Remove dim from rendered markdown lines (a light theme). The renderer dims
+/// the code fence header and the gutter itself; terminals blend dim text into
+/// a light ground. Runs on a finished block, after its spacing and wrapping
+/// were decided from the theme styles.
+fn undim_lines(lines: &mut [ftui::text::Line<'static>]) {
+    let dim = ftui::style::StyleFlags::DIM;
+    for line in lines {
+        let dimmed = |span: &ftui::text::Span<'static>| {
+            span.style
+                .and_then(|style| style.attrs)
+                .is_some_and(|attrs| attrs.contains(dim))
+        };
+        if !line.spans().iter().any(dimmed) {
+            continue;
+        }
+        *line = ftui::text::Line::from_spans(line.spans().iter().cloned().map(|mut span| {
+            if let Some(attrs) = span.style.as_mut().and_then(|style| style.attrs.as_mut()) {
+                attrs.remove(dim);
+            }
+            span
+        }));
     }
 }
 
@@ -2539,6 +2826,9 @@ pub struct PiFtuiModel {
     /// above the editor as OMP shows them. A missing or empty list removes
     /// that key.
     ext_widgets: std::collections::BTreeMap<String, Vec<ftui::text::Line<'static>>>,
+    /// The raw lines behind `ext_widgets`, to build them again when the
+    /// palette changes.
+    ext_widget_source: std::collections::BTreeMap<String, Vec<String>>,
     /// Ask-tool card currently collecting answers via the editor.
     active_ask: Option<ActiveAsk>,
     /// Extension UI prompt currently collecting a reply (bd-1eoh4).
@@ -2707,6 +2997,17 @@ pub struct PiFtuiModel {
     /// Shape escapes written, for tests.
     #[cfg(test)]
     shape_writes: Vec<&'static str>,
+    /// The markdown colors, built with the palette.
+    markdown_theme: ftui_extras::markdown::MarkdownTheme,
+    /// Whether the palette follows the terminal's light/dark reports.
+    follow_system: bool,
+    /// The last scheme the terminal reported, also while a named theme is on.
+    reported_background: Option<crate::theme::TerminalBackground>,
+    /// Theme report control codes written, for tests.
+    #[cfg(test)]
+    theme_writes: Vec<&'static str>,
+    /// Armed while the theme reports are switched on.
+    theme_reports: ThemeReportsGuard,
     /// Prompts sent this session, oldest first (up/down recall; `/history`).
     input_history: Vec<String>,
     /// Which history entry the editor shows while recalling; `None` when
@@ -3122,6 +3423,7 @@ impl PiFtuiModel {
             ext_working: None,
             ext_custom: None,
             ext_widgets: std::collections::BTreeMap::new(),
+            ext_widget_source: std::collections::BTreeMap::new(),
             active_ask: None,
             active_ext: None,
             active_ext_navigation: None,
@@ -3191,6 +3493,12 @@ impl PiFtuiModel {
             cursor_shown: Cell::new(false),
             #[cfg(test)]
             shape_writes: Vec::new(),
+            markdown_theme: ftui_extras::markdown::MarkdownTheme::default(),
+            follow_system: false,
+            reported_background: None,
+            #[cfg(test)]
+            theme_writes: Vec::new(),
+            theme_reports: ThemeReportsGuard::default(),
             input_history: Vec::new(),
             history_cursor: None,
             history_draft: String::new(),
@@ -3227,7 +3535,10 @@ impl PiFtuiModel {
         self.autocomplete.close();
         self.pending_image_pastes.clear();
         self.input.reset_mouse_interaction();
-        let previous = std::mem::replace(&mut self.input, Self::new_input_editor());
+        let previous = std::mem::replace(
+            &mut self.input,
+            self.palette.style_editor(Self::new_input_editor()),
+        );
         if self.login_draft.is_none() {
             self.login_draft = Some(LoginDraft {
                 input: previous,
@@ -3261,7 +3572,7 @@ impl PiFtuiModel {
         if cancel_driver {
             self.send_command(UiCommand::CancelLogin);
         }
-        self.input = Self::new_input_editor();
+        self.input = self.palette.style_editor(Self::new_input_editor());
         self.restore_login_draft();
     }
 
@@ -3828,10 +4139,17 @@ impl PiFtuiModel {
         self
     }
 
+    /// Follow the terminal's light/dark reports (the theme is `auto`).
+    #[must_use]
+    pub const fn with_follow_system(mut self, follow: bool) -> Self {
+        self.follow_system = follow;
+        self
+    }
+
     /// Apply a theme-derived palette (defaults to the built-in colors).
     #[must_use]
-    pub const fn with_palette(mut self, palette: FtuiPalette) -> Self {
-        self.palette = palette;
+    pub fn with_palette(mut self, palette: FtuiPalette) -> Self {
+        self.set_palette(palette);
         self
     }
 
@@ -6888,12 +7206,16 @@ impl PiFtuiModel {
             return true;
         }
         if canon == "/theme" {
-            self.picker = Some(PickerOverlay::new(
+            let mut picker = PickerOverlay::new(
                 "Theme (Enter to apply, Esc to close)",
-                self.theme_names(),
+                self.theme_picker_names(),
                 Vec::new(),
                 PickerKind::Theme,
-            ));
+            );
+            // `system` is the first entry. A named theme starts on `dark`,
+            // the first of them.
+            picker.selected = usize::from(!self.follow_system);
+            self.picker = Some(picker);
             return true;
         }
         if let Some(spec) = strip_command(clean, "/theme") {
@@ -7602,6 +7924,18 @@ impl PiFtuiModel {
         names
     }
 
+    /// The `/theme` picker rows: `system` (a mode, not a theme) first, then
+    /// the themes. A theme file named `system` adds no second row.
+    fn theme_picker_names(&self) -> Vec<String> {
+        let mut names = vec![String::from("system")];
+        names.extend(
+            self.theme_names()
+                .into_iter()
+                .filter(|name| !name.eq_ignore_ascii_case("system")),
+        );
+        names
+    }
+
     /// The theme an extension asks for by name, if `/theme` offers it.
     fn listed_theme(&self, name: &str) -> Option<crate::theme::Theme> {
         if !self
@@ -7617,14 +7951,76 @@ impl PiFtuiModel {
     /// Switch the palette to the theme `spec` names (a built-in, a discovered
     /// theme, `auto`, or a theme file).
     fn apply_theme(&mut self, spec: &str) -> crate::error::Result<()> {
-        let theme = crate::theme::Theme::resolve_spec(spec, &self.file_ref_cwd)?;
-        self.palette = FtuiPalette::from_theme(&theme);
-        // Role styling is palette-derived: drop every cached block so the
-        // whole transcript re-renders under the new theme.
-        self.render_cache.borrow_mut().clear();
+        let follows = crate::theme::spec_follows_system(Some(spec));
+        let theme = if follows {
+            // The last report of this run counts before the environment.
+            let background = crate::theme::background_from(
+                self.reported_background
+                    .or_else(crate::theme::reported_background),
+                std::env::var("COLORFGBG").ok().as_deref(),
+            );
+            crate::theme::Theme::from_background(background)
+        } else {
+            crate::theme::Theme::resolve_spec(spec, &self.file_ref_cwd)?
+        };
+        self.follow_system = follows;
+        self.install_palette(FtuiPalette::from_theme(&theme));
         self.push_entry(EntryRole::System, format!("theme set to {spec}"));
         self.scroll_from_tail = 0;
         Ok(())
+    }
+
+    /// Take a palette and build the colors that follow from it, once: the
+    /// markdown theme and the base style of the input editor.
+    fn set_palette(&mut self, palette: FtuiPalette) {
+        self.palette = palette;
+        self.markdown_theme = palette.markdown_theme();
+        let editor = std::mem::replace(&mut self.input, TextArea::new());
+        self.input = palette.style_editor(editor);
+        // The other editors keep their style until they are shown again.
+        if let Some(parked) = &mut self.login_draft {
+            let editor = std::mem::replace(&mut parked.input, TextArea::new());
+            parked.input = palette.style_editor(editor);
+        }
+        if let Some(web) = &mut self.web_remote {
+            let editor = std::mem::replace(&mut web.draft, TextArea::new());
+            web.draft = palette.style_editor(editor);
+        }
+        self.ext_widgets = self
+            .ext_widget_source
+            .iter()
+            .map(|(key, lines)| {
+                let lines = lines
+                    .iter()
+                    .map(|line| self.widget_line(key, line))
+                    .collect();
+                (key.clone(), lines)
+            })
+            .collect();
+    }
+
+    /// Switch the palette without a chat line or a scroll change.
+    fn install_palette(&mut self, palette: FtuiPalette) {
+        self.set_palette(palette);
+        // Role styling is palette-derived: drop every cached block so the
+        // whole transcript re-renders under the new theme.
+        self.render_cache.borrow_mut().clear();
+    }
+
+    /// The terminal changed its scheme while the theme follows the system.
+    /// Silent: no chat line, no scroll, no save. The same scheme again
+    /// changes nothing.
+    fn follow_background(&mut self, background: crate::theme::TerminalBackground) {
+        let palette = FtuiPalette::from_theme(&crate::theme::Theme::from_background(background));
+        if palette != self.palette {
+            self.install_palette(palette);
+        }
+    }
+
+    fn write_theme_reports(&mut self, codes: &'static str) {
+        #[cfg(test)]
+        self.theme_writes.push(codes);
+        write_terminal_codes(codes);
     }
 
     /// `/theme` (picker or `/theme <name>`): apply the theme, then have the
@@ -8032,14 +8428,17 @@ impl PiFtuiModel {
                     })
             })
             .unwrap_or_default();
-        let lines: Vec<_> = content
-            .lines()
-            .map(|line| self.widget_line(&key, line))
-            .collect();
-        if lines.is_empty() {
+        let source: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
+        if source.is_empty() {
             self.ext_widgets.remove(&key);
+            self.ext_widget_source.remove(&key);
         } else {
-            self.ext_widgets.insert(key, lines);
+            let lines = source
+                .iter()
+                .map(|line| self.widget_line(&key, line))
+                .collect();
+            self.ext_widgets.insert(key.clone(), lines);
+            self.ext_widget_source.insert(key, source);
         }
     }
 
@@ -8065,11 +8464,13 @@ impl PiFtuiModel {
         use ftui::text::{Line, Span};
 
         if key != "rpi-usage-board" || !line.contains('\x1b') {
-            return Line::raw(sanitize(line).into_owned());
+            return self.palette.plain_line(sanitize(line).into_owned());
         }
         let clean = sanitize_sgr_only(line);
         let mut parts = clean.split("\x1b[");
-        let mut out = Line::raw(parts.next().unwrap_or_default().to_owned());
+        let mut out = self
+            .palette
+            .plain_line(parts.next().unwrap_or_default().to_owned());
         let mut color = None;
         for part in parts {
             let Some((code, text)) = part.split_once('m') else {
@@ -8078,11 +8479,11 @@ impl PiFtuiModel {
             color = match code {
                 "" | "0" | "39" => None,
                 // xterm-256 colors shared by Pi and code-tools/statusline.
-                "38;5;108" => Some(ftui::PackedRgba::rgb(135, 175, 135)),
-                "38;5;179" => Some(ftui::PackedRgba::rgb(215, 175, 95)),
-                "38;5;167" => Some(ftui::PackedRgba::rgb(215, 95, 95)),
+                "38;5;108" => Some(self.palette.scheme().usage_low),
+                "38;5;179" => Some(self.palette.scheme().usage_mid),
+                "38;5;167" => Some(self.palette.scheme().usage_high),
                 "31" => Some(self.palette.error),
-                "32" => Some(ftui::PackedRgba::rgb(40, 170, 100)),
+                "32" => Some(self.palette.scheme().shell_green),
                 "33" => Some(self.palette.warning),
                 "90" => Some(self.palette.muted),
                 _ => color,
@@ -8090,7 +8491,7 @@ impl PiFtuiModel {
             if !text.is_empty() {
                 let span = match color {
                     Some(fg) => Span::styled(text.to_owned(), ftui::Style::new().fg(fg)),
-                    None => Span::raw(text.to_owned()),
+                    None => self.palette.plain_span(text.to_owned()),
                 };
                 out.push_span(span);
             }
@@ -8101,7 +8502,7 @@ impl PiFtuiModel {
     /// The widgets in key order, each cut at [`EXT_WIDGET_MAX_LINES`] with a
     /// marker as OMP cuts it, and the whole set cut to `rows` the same way.
     fn widget_text(&self, rows: u16) -> Text<'_> {
-        let muted = ftui::Style::new().dim().fg(self.palette.muted);
+        let muted = self.palette.muted_style();
         let mut lines = Vec::new();
         for widget in self.ext_widgets.values() {
             lines.extend(widget.iter().take(EXT_WIDGET_MAX_LINES).cloned());
@@ -8215,7 +8616,7 @@ impl PiFtuiModel {
     /// The custom component's latest frame under a title row, showing its
     /// newest rows when it is taller than the body (as the classic overlay).
     fn custom_overlay_text<'a>(&self, overlay: &'a ExtCustomOverlay, rows: u16) -> Text<'a> {
-        let muted = ftui::Style::new().dim().fg(self.palette.muted);
+        let muted = self.palette.muted_style();
         let mut lines = vec![ftui::text::Line::from_spans([
             ftui::text::Span::styled(
                 overlay.title.as_deref().unwrap_or("Extension"),
@@ -8241,7 +8642,7 @@ impl PiFtuiModel {
                 .lines
                 .iter()
                 .skip(overlay.lines.len().saturating_sub(room))
-                .map(|line| ftui::text::Line::styled(line.as_str(), ftui::Style::new())),
+                .map(|line| ftui::text::Line::styled(line.as_str(), self.palette.base())),
         );
         Text::from_lines(lines)
     }
@@ -8303,7 +8704,9 @@ impl PiFtuiModel {
             }
             "setTheme" | "set_theme" => {
                 let name = requested_name();
-                let applied = self.listed_theme(&name).is_some() && self.apply_theme(&name).is_ok();
+                // `system` is a mode, not a listed theme, but it may be set.
+                let known = name == "system" || self.listed_theme(&name).is_some();
+                let applied = known && self.apply_theme(&name).is_ok();
                 self.send_ext_reply(answer(serde_json::Value::Bool(applied)));
                 true
             }
@@ -9790,7 +10193,7 @@ impl PiFtuiModel {
         // or mostly-plain replies unstyled). Tables are fitted to the body
         // width (gh #195: at natural width a wide table overflowed the frame
         // and its cells were clipped mid-column).
-        let theme = ftui_extras::markdown::MarkdownTheme::default();
+        let theme = self.markdown_theme.clone();
         let md = ftui_extras::markdown::MarkdownRenderer::new(theme.clone())
             .table_max_width(Self::table_width_for(width));
         let palette = self.palette;
@@ -9906,6 +10309,9 @@ impl PiFtuiModel {
             // blank-line runs, which wrapping must not manufacture, and the
             // cached line count has to be the visual one the scroll math uses.
             wrap_body_block(&mut block_lines, wrap_width, &theme);
+            if palette.light {
+                undim_lines(&mut block_lines);
+            }
             lines.extend(block_lines.iter().cloned());
             self.record_web_private_lines(local_only, first_line..lines.len());
             cache[idx] = Some(CachedBlock {
@@ -9928,6 +10334,9 @@ impl PiFtuiModel {
             let mut block = Vec::new();
             push_role_block(&mut block, EntryRole::Thinking, &text, &palette, &md);
             wrap_body_block(&mut block, wrap_width, &theme);
+            if palette.light {
+                undim_lines(&mut block);
+            }
             lines.extend(block);
             // A partially streamed credential cannot be identified by a
             // complete literal matcher. Publish text after the native entry
@@ -9946,6 +10355,9 @@ impl PiFtuiModel {
                 rendered.lines().to_vec()
             };
             wrap_body_block(&mut tail, wrap_width, &theme);
+            if palette.light {
+                undim_lines(&mut tail);
+            }
             lines.extend(tail);
             self.record_web_private_lines(true, first_line..lines.len());
         }
@@ -10389,6 +10801,7 @@ impl PiFtuiModel {
         frame.buffer.fill(area, ftui::render::cell::Cell::default());
         frame.cursor_position = None;
         Paragraph::new(Text::raw(sanitize(&text).into_owned()))
+            .style(self.palette.base())
             .wrap(WrapMode::Word)
             .render(area, frame);
     }
@@ -10396,6 +10809,22 @@ impl PiFtuiModel {
 
 impl Model for PiFtuiModel {
     type Message = PiFtuiMsg;
+
+    fn init(&mut self) -> Cmd<PiFtuiMsg> {
+        // The terminal is ready and in raw mode, and the startup probes are
+        // done, so the answer to the question is read by the live reader.
+        self.write_theme_reports(THEME_REPORTS_ON);
+        self.theme_reports.armed = true;
+        Cmd::none()
+    }
+
+    fn on_shutdown(&mut self) -> Cmd<PiFtuiMsg> {
+        // Runs before the runtime ends raw mode, on quit, error and signal.
+        if std::mem::take(&mut self.theme_reports.armed) {
+            self.write_theme_reports(THEME_REPORTS_OFF);
+        }
+        Cmd::none()
+    }
 
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let probe = self.watchdog.start();
@@ -10436,6 +10865,7 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Agent(_)
             | PiFtuiMsg::Goal(_)
             | PiFtuiMsg::Browser(_)
+            | PiFtuiMsg::SystemTheme(_)
             | PiFtuiMsg::Resumed
             | PiFtuiMsg::SuspendFinished(_) => LoopPhase::AgentEvent,
         };
@@ -10524,6 +10954,13 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Agent(agent) => self.handle_agent(agent),
             PiFtuiMsg::Goal(event) => self.handle_goal_event(event),
             PiFtuiMsg::Browser(event) => self.handle_browser_event(event),
+            PiFtuiMsg::SystemTheme(background) => {
+                self.reported_background = Some(background);
+                if self.follow_system {
+                    self.follow_background(background);
+                }
+                Cmd::none()
+            }
             // Back from a SIGTSTP stop: the suspend task already re-acquired
             // raw mode / alt screen / mouse; the next frame repaints the
             // freshly-cleared alternate buffer in full.
@@ -10636,6 +11073,9 @@ impl Model for PiFtuiModel {
         if let Some(web) = &self.web_remote {
             subscriptions.push(Box::new(WebRemoteSubscription(web.bridge.clone())));
         }
+        if self.follow_system {
+            subscriptions.push(Box::new(SystemThemeSubscription));
+        }
         if let Some(browser) = self.browser_subscription() {
             subscriptions.push(browser);
         }
@@ -10676,8 +11116,8 @@ impl PiFtuiModel {
             .unwrap_or(0)
             .min(32);
         let selected_style = ftui::Style::new().bold().fg(self.palette.accent);
-        let plain_style = ftui::Style::new();
-        let muted_style = ftui::Style::new().dim().fg(self.palette.muted);
+        let plain_style = self.palette.base();
+        let muted_style = self.palette.muted_style();
         let mut lines = Vec::with_capacity(window.len() + 1);
         for (row, item) in window.iter().enumerate() {
             let selected = self.autocomplete.selected == Some(offset + row);
@@ -10725,7 +11165,9 @@ impl PiFtuiModel {
             };
             lines.push(Line::styled(hint, muted_style));
         }
-        Paragraph::new(Text::from_lines(lines)).render(area, frame);
+        Paragraph::new(Text::from_lines(lines))
+            .style(self.palette.base())
+            .render(area, frame);
     }
 
     /// Modal picker body + footer hint. Lines borrow the picker's strings —
@@ -10762,14 +11204,14 @@ impl PiFtuiModel {
         } else {
             ftui::text::Line::from_spans([
                 ftui::text::Span::styled(picker.title.as_str(), title_style),
-                ftui::text::Span::styled(status.as_str(), title_style.dim()),
+                ftui::text::Span::styled(status.as_str(), self.palette.dimmed(title_style)),
             ])
         };
         let mut lines = vec![title];
         if shown == 0 {
             lines.push(ftui::text::Line::styled(
                 "  no matches (Backspace edits the filter)",
-                ftui::Style::new().dim().fg(self.palette.muted),
+                self.palette.muted_style(),
             ));
         }
         for (pos, &index) in picker
@@ -10783,15 +11225,17 @@ impl PiFtuiModel {
             let (marker, style) = if pos == picker.selected {
                 ("▸ ", ftui::Style::new().bold().fg(self.palette.accent))
             } else {
-                ("  ", ftui::Style::new())
+                ("  ", self.palette.base())
             };
             lines.push(ftui::text::Line::from_spans([
                 ftui::text::Span::styled(marker, style),
                 ftui::text::Span::styled(item.as_str(), style),
             ]));
         }
-        Paragraph::new(Text::from_lines(lines)).render(regions.body, frame);
-        let footer_style = ftui::Style::new().dim().fg(self.palette.muted);
+        Paragraph::new(Text::from_lines(lines))
+            .style(self.palette.base())
+            .render(regions.body, frame);
+        let footer_style = self.palette.muted_style();
         Paragraph::new(Text::from_lines([ftui::text::Line::styled(
             if matches!(picker.kind, PickerKind::Model) {
                 "#image #think #free #local · Enter apply · Esc close"
@@ -10853,7 +11297,9 @@ impl PiFtuiModel {
                 ));
             }
         }
-        Paragraph::new(Text::from_lines([title])).render(regions.header, frame);
+        Paragraph::new(Text::from_lines([title]))
+            .style(self.palette.base())
+            .render(regions.header, frame);
 
         // Modal picker takes over the conversation body while open.
         if let Some(picker) = &self.picker {
@@ -10868,6 +11314,7 @@ impl PiFtuiModel {
         {
             // An open custom component takes the conversation body.
             Paragraph::new(self.custom_overlay_text(overlay, regions.body.height))
+                .style(self.palette.base())
                 .render(regions.body, frame);
             0
         } else {
@@ -10922,7 +11369,9 @@ impl PiFtuiModel {
             // frame.
             let window =
                 Text::from_lines(body_text.lines().iter().skip(offset).take(visible).cloned());
-            Paragraph::new(window).render(regions.body, frame);
+            Paragraph::new(window)
+                .style(self.palette.base())
+                .render(regions.body, frame);
             if self.mouse && !self.web_sensitive_surface() {
                 let end = (offset + visible).min(total_lines);
                 self.transcript_drag.borrow_mut().paint(
@@ -11027,7 +11476,7 @@ impl PiFtuiModel {
             let status_style = if self.state == AgentUiState::Working || self.busy.is_some() {
                 ftui::Style::new().fg(self.palette.warning)
             } else {
-                ftui::Style::new().dim().fg(self.palette.muted)
+                self.palette.muted_style()
             };
             let mut spans = Vec::new();
             if !status_line.is_empty() {
@@ -11040,6 +11489,7 @@ impl PiFtuiModel {
                 spans.extend(status_segments);
             }
             Paragraph::new(Text::from_lines([ftui::text::Line::from_spans(spans)]))
+                .style(self.palette.base())
                 .render(regions.status, frame);
         }
 
@@ -11073,7 +11523,9 @@ impl PiFtuiModel {
             }) {
                 self.hide_web_region(regions.widgets);
             }
-            Paragraph::new(self.widget_text(regions.widgets.height)).render(regions.widgets, frame);
+            Paragraph::new(self.widget_text(regions.widgets.height))
+                .style(self.palette.base())
+                .render(regions.widgets, frame);
         }
 
         // Slash-command completion popup (issue #208), pinned to the editor.
@@ -11102,6 +11554,7 @@ impl PiFtuiModel {
             Paragraph::new(Text::raw(
                 "… processing (esc to abort, ctrl+c twice to quit)",
             ))
+            .style(self.palette.base())
             .render(editor, frame);
         }
         if gutter.width > 0 {
@@ -11143,7 +11596,7 @@ impl PiFtuiModel {
                 footer.push_str(" · F8 browser access");
             }
         }
-        let footer_style = ftui::Style::new().dim().fg(self.palette.muted);
+        let footer_style = self.palette.muted_style();
         if scope.is_some_and(|scope| scope.is_sensitive(&footer)) {
             self.hide_web_region(regions.footer);
         }
@@ -14918,10 +15371,7 @@ fn render_compact_status(
             return false;
         }
         if sep != 0 {
-            spans.push(ftui::text::Span::styled(
-                SEP,
-                ftui::Style::new().dim().fg(palette.muted),
-            ));
+            spans.push(ftui::text::Span::styled(SEP, palette.muted_style()));
         }
         spans.push(ftui::text::Span::styled(text, style));
         if let Some(tail) = tail {
@@ -14978,9 +15428,9 @@ fn render_compact_status(
         );
     // Match the usage board's xterm colors (167, 179, 108).
     let color = match pct {
-        80.. => ftui::PackedRgba::rgb(215, 95, 95),
-        50.. => ftui::PackedRgba::rgb(215, 175, 95),
-        _ => ftui::PackedRgba::rgb(135, 175, 135),
+        80.. => palette.scheme().usage_high,
+        50.. => palette.scheme().usage_mid,
+        _ => palette.scheme().usage_low,
     };
     let size_shown = size.is_some();
     push(context, ftui::Style::new().fg(color), size);
@@ -16380,6 +16830,9 @@ fn terminal_replacement_error(
 /// Config values this stack reads directly rather than through the SDK session
 /// options, grouped so `run` keeps a signature someone can read.
 pub struct FtuiSettings {
+    /// The theme follows the terminal's light/dark reports (it is `auto`,
+    /// `system`, `light/dark` or unset).
+    pub theme_follows_system: bool,
     /// Browser access owned by this local TUI lifetime.
     pub web_remote: Option<crate::web_remote::WebRemoteSettings>,
     /// Select the supervised proposal companion or the terminal mirror.
@@ -16528,6 +16981,7 @@ pub fn run(
         }
     }
     let FtuiSettings {
+        theme_follows_system,
         web_remote,
         web_remote_mode,
         markdown_spacing,
@@ -17789,6 +18243,7 @@ pub fn run(
         .with_ask_reply_channel(ask_reply_tx)
         .with_current_ask(current_ask)
         .with_palette(FtuiPalette::from_theme(theme))
+        .with_follow_system(theme_follows_system)
         .with_available_models(available_models)
         .with_restart_request(Arc::clone(&restart_requested))
         .with_available_sessions(available_sessions)
@@ -29377,7 +29832,7 @@ mod tests {
         // Keys go to the picker, not the editor.
         sim.inject_event(key(KeyCode::Char('j'), Modifiers::empty()));
         assert!(sim.model().input.is_empty(), "picker leaked keys to editor");
-        assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
+        assert_eq!(sim.model().picker.as_ref().unwrap().selected, 2);
         // Enter applies light and closes.
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert!(sim.model().picker.is_none(), "picker did not close");
@@ -29393,6 +29848,1084 @@ mod tests {
                 .any(|e| e.text.contains("theme set to light")),
             "confirmation note missing"
         );
+    }
+
+    // ── follow the terminal's light/dark reports ────────────────────────
+
+    use crate::theme::TerminalBackground;
+
+    fn light_accent() -> ftui::PackedRgba {
+        FtuiPalette::from_theme(&crate::theme::Theme::light()).accent
+    }
+
+    fn dark_accent() -> ftui::PackedRgba {
+        FtuiPalette::from_theme(&crate::theme::Theme::dark()).accent
+    }
+
+    /// A model that follows the system, with its agent and save channels.
+    fn follow_sim() -> (
+        mpsc::Sender<PiMsg>,
+        mpsc::Receiver<UiCommand>,
+        ProgramSimulator<PiFtuiModel>,
+    ) {
+        let (agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        // `run` starts from the palette of the detected theme, here dark.
+        let model = PiFtuiModel::new(rx)
+            .with_palette(FtuiPalette::from_theme(&crate::theme::Theme::dark()))
+            .with_submit_channel(submit_tx)
+            .with_follow_system(true);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        (agent_tx, submit_rx, sim)
+    }
+
+    #[test]
+    fn auto_theme_follows_a_report() {
+        let (_agent_tx, submit_rx, mut sim) = follow_sim();
+        finish_turn(&mut sim, "an answer");
+        type_str(&mut sim, "my draft");
+        sim.model_mut().scroll_from_tail = 3;
+        let _ = sim.model().conversation_text(TEST_BODY_WIDTH);
+        let lines = sim.model().transcript.len();
+        assert_eq!(sim.model().palette.accent, dark_accent());
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+
+        assert_eq!(sim.model().palette.accent, light_accent());
+        assert_eq!(sim.model().transcript.len(), lines, "no chat line");
+        assert_eq!(sim.model().scroll_from_tail, 3, "no scroll reset");
+        assert_eq!(sim.model().input.text(), "my draft");
+        assert!(submit_rx.try_recv().is_err(), "nothing is saved");
+        let _ = sim.model().conversation_text(TEST_BODY_WIDTH);
+        assert_eq!(sim.model().render_stats.get().1, 0, "cached blocks dropped");
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        assert_eq!(sim.model().palette.accent, dark_accent());
+    }
+
+    #[test]
+    fn a_chosen_theme_ignores_reports() {
+        // `--theme dark`: the model starts without following.
+        let (_tx, model) = new_model();
+        let model = model
+            .with_palette(FtuiPalette::from_theme(&crate::theme::Theme::dark()))
+            .with_follow_system(false);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        assert_eq!(sim.model().palette.accent, dark_accent());
+
+        // `/theme light` stops the following.
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        type_str(&mut sim, "/theme light");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(!sim.model().follow_system);
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        assert_eq!(sim.model().palette.accent, light_accent());
+
+        // So does an extension that sets a theme.
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx)
+            .with_ext_reply_channel(ext_tx)
+            .with_follow_system(true);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "q",
+            "setTheme",
+            serde_json::json!({"name": "light"}),
+        ))));
+        assert_eq!(
+            ext_rx.try_recv().ok().and_then(|r| r.value),
+            Some(serde_json::Value::Bool(true))
+        );
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        assert_eq!(sim.model().palette.accent, light_accent());
+    }
+
+    #[test]
+    fn theme_auto_follows_again_and_uses_the_last_report() {
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        type_str(&mut sim, "/theme dark");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(!sim.model().follow_system);
+        // A report while a named theme is on is ignored, but remembered.
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        assert_eq!(sim.model().palette.accent, dark_accent());
+
+        type_str(&mut sim, "/theme auto");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(sim.model().follow_system);
+        assert_eq!(sim.model().palette.accent, light_accent());
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        assert_eq!(sim.model().palette.accent, dark_accent());
+    }
+
+    #[test]
+    fn theme_picker_offers_system_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let themes = dir.path().join(".pi").join("themes");
+        std::fs::create_dir_all(&themes).expect("themes dir");
+        let mut clash = crate::theme::Theme::light();
+        clash.name = String::from("System");
+        std::fs::write(
+            themes.join("system.json"),
+            serde_json::to_string(&clash).expect("theme JSON"),
+        )
+        .expect("write theme");
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let mut model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_follow_system(true);
+        model.file_ref_cwd = dir.path().to_path_buf();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+
+        type_str(&mut sim, "/theme");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let picker = sim.model().picker.as_ref().expect("picker");
+        assert_eq!(picker.items[0], "system");
+        assert_eq!(
+            picker
+                .items
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case("system"))
+                .count(),
+            1,
+            "a theme file named system adds no second entry: {:?}",
+            picker.items
+        );
+        assert_eq!(&picker.items[1..4], ["dark", "light", "solarized"]);
+        assert_eq!(picker.selected, 0, "selected while following the system");
+
+        // Enter on it follows the system and saves `system`.
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty())); // dark
+        assert!(!sim.model().follow_system);
+        assert_eq!(
+            submit_rx.try_recv().expect("saved"),
+            UiCommand::SaveTheme {
+                spec: String::from("dark")
+            }
+        );
+        type_str(&mut sim, "/theme");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_ne!(
+            sim.model().picker.as_ref().expect("picker").selected,
+            0,
+            "not selected while a named theme is on"
+        );
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty())); // system
+        assert!(sim.model().follow_system);
+        assert_eq!(
+            submit_rx.try_recv().expect("saved"),
+            UiCommand::SaveTheme {
+                spec: String::from("system")
+            }
+        );
+        assert!(
+            sim.model()
+                .transcript
+                .iter()
+                .any(|entry| entry.text.contains("theme set to system"))
+        );
+
+        // `/theme system` does the same.
+        type_str(&mut sim, "/theme light");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(!sim.model().follow_system);
+        let _ = submit_rx.try_recv();
+        type_str(&mut sim, "/theme system");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(sim.model().follow_system);
+        assert_eq!(
+            submit_rx.try_recv().expect("saved"),
+            UiCommand::SaveTheme {
+                spec: String::from("system")
+            }
+        );
+    }
+
+    #[test]
+    fn an_extension_can_set_system_but_does_not_list_it() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        for (method, name) in [("setTheme", "light"), ("setTheme", "system")] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+                "q",
+                method,
+                serde_json::json!({ "name": name }),
+            ))));
+            assert_eq!(
+                ext_rx.try_recv().ok().and_then(|r| r.value),
+                Some(serde_json::Value::Bool(true)),
+                "{name}"
+            );
+            assert_eq!(sim.model().follow_system, name == "system", "{name}");
+        }
+        let listed = sim.model().theme_names();
+        assert!(!listed.iter().any(|name| name == "system"), "{listed:?}");
+    }
+
+    /// Contrast of a color against white (WCAG: 1.05 / (luminance + 0.05)).
+    fn contrast_with_white(color: ftui::PackedRgba) -> f64 {
+        let channel = |value: u8| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = 0.0722_f64.mul_add(
+            channel(color.b()),
+            0.2126_f64.mul_add(channel(color.r()), 0.7152 * channel(color.g())),
+        );
+        1.05 / (luminance + 0.05)
+    }
+
+    /// The least contrast against white that text may have on a light theme.
+    const LIGHT_MIN_CONTRAST: f64 = 5.5;
+
+    /// The visible cells with no background of their own: the ones that must
+    /// be readable on a light theme.
+    fn plain_text_cells(
+        buf: &ftui::Buffer,
+        width: u16,
+        height: u16,
+    ) -> Vec<(char, ftui::render::cell::Cell)> {
+        let mut found = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let Some(cell) = buf.get(x, y) else { continue };
+                let Some(ch) = cell.content.as_char() else {
+                    continue;
+                };
+                if !ch.is_whitespace() && cell.bg == ftui::PackedRgba::TRANSPARENT {
+                    found.push((ch, *cell));
+                }
+            }
+        }
+        found
+    }
+
+    /// A transcript with every kind of styled text, a system line, a draft
+    /// and a widget line, in a model that follows the system.
+    fn styled_sim(table: bool) -> ProgramSimulator<PiFtuiModel> {
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        let mut answer = String::from(
+            "# Heading\n\nSome `inline code` and a [link](https://example.com).\n\n\
+             > a quote\n\n- a list item\n\n```rust\nlet x = 1;\n```\n",
+        );
+        if table {
+            answer.push_str("\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        }
+        finish_turn(&mut sim, &answer);
+        sim.model_mut()
+            .push_entry(EntryRole::System, String::from("a system line"));
+        send_ui_effect(
+            &mut sim,
+            "setWidget",
+            serde_json::json!({"widgetKey": "demo", "lines": ["a widget line"]}),
+        );
+        type_str(&mut sim, "my draft words");
+        sim
+    }
+
+    #[test]
+    fn light_theme_makes_all_plain_text_readable() {
+        let mut sim = styled_sim(false);
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        let buf = sim.capture_frame(80, 40).clone();
+        let cells = plain_text_cells(&buf, 80, 40);
+        assert!(cells.len() > 80, "the frame has text");
+        let dim = ftui::render::cell::StyleFlags::DIM;
+        let mut bad = Vec::new();
+        for (ch, cell) in cells {
+            if contrast_with_white(cell.fg) < LIGHT_MIN_CONTRAST || cell.attrs.has_flag(dim) {
+                bad.push((ch, cell.fg, cell.attrs.has_flag(dim)));
+            }
+        }
+        assert!(bad.is_empty(), "unreadable text cells: {bad:?}");
+    }
+
+    type Sim = ProgramSimulator<PiFtuiModel>;
+
+    fn light_palette() -> FtuiPalette {
+        FtuiPalette::from_theme(&crate::theme::Theme::light())
+    }
+
+    fn sim_of(model: PiFtuiModel) -> Sim {
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim
+    }
+
+    fn enter(sim: &mut Sim) {
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+    }
+
+    fn run_command(sim: &mut Sim, command: &str) {
+        type_str(sim, command);
+        enter(sim);
+    }
+
+    /// A model with a save channel that stays open for the whole test.
+    fn model_with_commands() -> PiFtuiModel {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        std::mem::forget(submit_rx);
+        PiFtuiModel::new(rx).with_submit_channel(submit_tx)
+    }
+
+    fn status_snapshot(pct: u8) -> PiMsg {
+        PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+            model: String::from("gpt-5"),
+            thinking: Some(String::from("high")),
+            mode: String::from("plan"),
+            cwd: String::from("/work/project"),
+            vcs: Some(String::from("main")),
+            context_pct: pct,
+            context_window: 200_000,
+            ..Default::default()
+        })
+    }
+
+    /// A transcript card, set up in the dark theme.
+    fn card_sim(state: CardState, detail: Option<String>, diff: bool, expanded: bool) -> Sim {
+        let mut sim = dark_sim();
+        let model = sim.model_mut();
+        model.push_tool_card("t1", "bash ls -la", "bash");
+        if let Some(entry) = model.transcript.last_mut() {
+            entry.card = Some(state);
+            entry.detail = detail;
+            entry.diff_styled = diff;
+        }
+        model.tools_expanded = expanded;
+        sim
+    }
+
+    fn dark_sim() -> Sim {
+        let (_tx, model) = new_model();
+        sim_of(model)
+    }
+
+    fn long_detail(diff: bool) -> String {
+        (0..30)
+            .map(|i| match (diff, i % 3) {
+                (true, 0) => format!("-old line {i}"),
+                (true, 1) => format!("+new line {i}"),
+                _ => format!(" context {i}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn ask_sim() -> Sim {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        std::mem::forget(reply_rx);
+        let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        let mut sim = sim_of(model);
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let mut first = question("Pick a color?", &["red", "blue"], false);
+        first.header = Some(String::from("Colors"));
+        first.options[0].description = Some(String::from("a warm color"));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "ask-1",
+            vec![first, question("Pick tools?", &["hammer", "saw"], true)],
+        ))));
+        type_str(&mut sim, "my typed reply");
+        sim
+    }
+
+    fn ext_prompt_sim(method: &str, payload: serde_json::Value) -> Sim {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        std::mem::forget(ext_rx);
+        let model = PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx);
+        let mut sim = sim_of(model);
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "ext-1", method, payload,
+        ))));
+        type_str(&mut sim, "typed answer");
+        sim
+    }
+
+    fn custom_overlay_sim() -> Sim {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        std::mem::forget(ext_rx);
+        let mut sim = sim_of(PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "poll",
+            "custom",
+            serde_json::json!({"mode": "poll", "widgetKey": EXT_CUSTOM_OVERLAY_KEY}),
+        ))));
+        send_ui_effect(
+            &mut sim,
+            "setWidget",
+            serde_json::json!({
+                "widgetKey": EXT_CUSTOM_OVERLAY_KEY,
+                "title": "Tetris",
+                "lines": ["score 10", "next: L"],
+            }),
+        );
+        sim
+    }
+
+    fn usage_board_sim() -> Sim {
+        let mut sim = dark_sim();
+        send_usage_board(&mut sim);
+        sim
+    }
+
+    fn send_usage_board(sim: &mut Sim) {
+        send_ui_effect(
+            sim,
+            "setWidget",
+            serde_json::json!({
+                "widgetKey": "rpi-usage-board",
+                "lines": [
+                    "\u{1b}[38;5;108mlow\u{1b}[0m \u{1b}[38;5;179mmid\u{1b}[0m \
+                     \u{1b}[38;5;167mhigh\u{1b}[0m plain",
+                    "\u{1b}[31mred\u{1b}[0m \u{1b}[32mgreen\u{1b}[0m \
+                     \u{1b}[33myellow\u{1b}[0m \u{1b}[90mgrey\u{1b}[0m",
+                ],
+            }),
+        );
+    }
+
+    fn web_panel_sim(open: bool, draft: bool) -> Sim {
+        let (mut model, bridge, commands) = web_test_model();
+        std::mem::forget(commands);
+        if draft {
+            grant_web_control(&mut model, &bridge);
+            web_input(
+                &mut model,
+                &bridge,
+                1,
+                WebRemoteInput::Paste {
+                    text: String::from("remote question"),
+                },
+            );
+        }
+        model.web_remote.as_mut().unwrap().panel_open = open;
+        sim_of(model)
+    }
+
+    fn browser_screen_sim() -> Sim {
+        let server =
+            crate::web_remote::CompanionServer::start(crate::web_remote::WebRemoteSettings {
+                port: 0,
+                ..Default::default()
+            })
+            .expect("companion server");
+        let (ui, events) = browser::CompanionUi::new(server.handle(), false).expect("companion ui");
+        let (_tx, rx) = mpsc::channel();
+        let mut model = PiFtuiModel::new(rx).with_browser(Some(ui));
+        model.displayed_session_id = Some(String::from("s1"));
+        // The server and the event channel must outlive the frame.
+        std::mem::forget(server);
+        std::mem::forget(events);
+        sim_of(model)
+    }
+
+    fn settings_sim(steps: &[KeyCode]) -> Sim {
+        let mut sim = sim_of(model_with_commands());
+        sim.inject_event(key(KeyCode::F(2), Modifiers::empty()));
+        sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot: settings_snapshot_fixture(),
+            changed: None,
+        }));
+        for code in steps {
+            sim.inject_event(key(*code, Modifiers::empty()));
+        }
+        sim
+    }
+
+    fn model_picker_sim(filter: &str) -> Sim {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        std::mem::forget(submit_rx);
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_available_models(vec![
+                String::from("openai/gpt-5"),
+                String::from("deepseek/deepseek-v4-pro"),
+            ]);
+        let mut sim = sim_of(model);
+        run_command(&mut sim, "/model");
+        type_str(&mut sim, filter);
+        sim
+    }
+
+    fn first_start_sim() -> Sim {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        std::mem::forget(submit_rx);
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_first_start(Some(full_offer()))
+            .with_alt_screen(true);
+        let mut sim = sim_of(model);
+        sim.model_mut().displayed_session_id = Some(String::from("s1"));
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot::default(),
+        )));
+        sim
+    }
+
+    /// The text of the cells that are not readable on a light theme, or
+    /// `None` when every cell is.
+    fn unreadable_text(sim: &mut Sim, width: u16, height: u16) -> Option<String> {
+        let buf = sim.capture_frame(width, height).clone();
+        let cells = plain_text_cells(&buf, width, height);
+        if cells.is_empty() {
+            return Some(String::from("nothing is drawn"));
+        }
+        let dim = ftui::render::cell::StyleFlags::DIM;
+        let bad: Vec<_> = cells
+            .iter()
+            .filter(|(_, cell)| {
+                contrast_with_white(cell.fg) < LIGHT_MIN_CONTRAST || cell.attrs.has_flag(dim)
+            })
+            .collect();
+        let (_, first) = bad.first()?;
+        let text: String = bad.iter().map(|(ch, _)| *ch).take(50).collect();
+        Some(format!(
+            "{} cells, text {text:?}, first color {:?}, dim {}",
+            bad.len(),
+            first.fg,
+            first.attrs.has_flag(dim),
+        ))
+    }
+
+    #[test]
+    fn light_theme_makes_every_surface_readable() {
+        let long_text = "word ".repeat(40);
+        // The last field: the theme changes after the surface is set up.
+        let mut surfaces: Vec<(&str, u16, u16, Sim, bool)> = Vec::new();
+        let mut add = |name, height, sim| surfaces.push((name, 80, height, sim, true));
+
+        let mut sim = dark_sim();
+        run_command(&mut sim, "/theme");
+        add("theme picker", 12, sim);
+        add("model picker", 12, model_picker_sim(""));
+        add("model picker, filter", 12, model_picker_sim("gpt"));
+        add("model picker, no match", 12, model_picker_sim("zzz"));
+        add("settings list", 24, settings_sim(&[]));
+        add("settings sub page", 24, settings_sim(&[KeyCode::Enter]));
+        add(
+            "settings sub page, later row",
+            24,
+            settings_sim(&[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter]),
+        );
+        add("first start options", 24, first_start_sim());
+
+        let mut sim = dark_sim();
+        type_str(&mut sim, "/");
+        add("slash autocomplete", 16, sim);
+        let mut sim = dark_sim();
+        type_str(&mut sim, "/");
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        add("slash autocomplete, selected row", 16, sim);
+
+        let mut sim = dark_sim();
+        run_command(&mut sim, "/help");
+        add("help", 70, sim);
+        let mut sim = dark_sim();
+        run_command(&mut sim, "/hotkeys");
+        add("hotkeys", 70, sim);
+
+        add("ask card with a typed draft", 30, ask_sim());
+        add(
+            "extension confirm prompt",
+            20,
+            ext_prompt_sim(
+                "confirm",
+                serde_json::json!({"title": "Deploy?", "message": "Ship to prod?"}),
+            ),
+        );
+        add(
+            "extension select prompt",
+            20,
+            ext_prompt_sim(
+                "select",
+                serde_json::json!({"title": "Pick", "options": ["one", "two"]}),
+            ),
+        );
+        add(
+            "extension input prompt",
+            20,
+            ext_prompt_sim("input", serde_json::json!({"title": "Name?"})),
+        );
+        add("extension custom overlay", 16, custom_overlay_sim());
+
+        let mut sim = dark_sim();
+        sim.model_mut()
+            .start_login_input(String::from("openai"), false);
+        type_str(&mut sim, "secret-key");
+        add("login prompt", 12, sim);
+
+        add(
+            "tool card running",
+            12,
+            card_sim(CardState::Pending, None, false, false),
+        );
+        add(
+            "tool card ok, folded",
+            24,
+            card_sim(CardState::Ok, Some(long_detail(false)), false, false),
+        );
+        add(
+            "tool card ok, open",
+            50,
+            card_sim(CardState::Ok, Some(long_detail(false)), false, true),
+        );
+        add(
+            "tool card error",
+            24,
+            card_sim(CardState::Err, Some(long_detail(false)), false, false),
+        );
+        add(
+            "tool card diff, folded",
+            24,
+            card_sim(CardState::Ok, Some(long_detail(true)), true, false),
+        );
+        add(
+            "tool card diff, open",
+            50,
+            card_sim(CardState::Ok, Some(long_detail(true)), true, true),
+        );
+
+        let mut sim = dark_sim();
+        sim.model_mut()
+            .push_entry(EntryRole::Thinking, String::from("weighing the options"));
+        add("thinking, folded", 12, sim);
+        let mut sim = dark_sim();
+        sim.model_mut().show_thinking = true;
+        sim.model_mut()
+            .push_entry(EntryRole::Thinking, String::from("weighing the options"));
+        add("thinking, shown", 12, sim);
+        let mut sim = dark_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ThinkingDelta(long_text.clone())));
+        add("thinking, live", 12, sim);
+
+        let mut sim = dark_sim();
+        sim.model_mut()
+            .push_entry(EntryRole::Error, String::from("something failed"));
+        sim.model_mut()
+            .set_error_banner(String::from("banner: provider is down"));
+        add("error entry and banner", 12, sim);
+
+        let mut sim = dark_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ToolStart {
+            name: "bash".into(),
+            tool_id: "t1".into(),
+        }));
+        add("working status line", 12, sim);
+        let mut sim = dark_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(long_text)));
+        add("streaming answer", 12, sim);
+        let mut sim = dark_sim();
+        send_ui_effect(
+            &mut sim,
+            "setStatus",
+            serde_json::json!({"statusKey": "git", "statusText": "main clean"}),
+        );
+        send_ui_effect(
+            &mut sim,
+            "setStatus",
+            serde_json::json!({"statusKey": "header:x", "statusText": "header note"}),
+        );
+        sim.model_mut().usage_line = Some(String::from("12k tokens"));
+        add("extension status and header", 12, sim);
+
+        let mut sim = sim_of(model_with_commands());
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        run_command(&mut sim, "queued while working");
+        add("queued message", 12, sim);
+
+        for (name, pct) in [
+            ("context row, low", 20),
+            ("context row, middle", 60),
+            ("context row, high", 90),
+        ] {
+            let mut sim = dark_sim();
+            sim.send(PiFtuiMsg::Agent(status_snapshot(pct)));
+            add(name, 8, sim);
+        }
+
+        add("usage board widget", 12, usage_board_sim());
+        add("web panel", 24, web_panel_sim(true, false));
+        add("web draft editor", 24, web_panel_sim(false, true));
+        add("browser screen", 24, browser_screen_sim());
+
+        let mut sim = dark_sim();
+        sim.model_mut().input.set_placeholder("run the tests");
+        add("editor suggestion text", 8, sim);
+
+        // The editors made after the theme changed.
+        let mut sim = dark_sim();
+        sim.model_mut().install_palette(light_palette());
+        sim.model_mut()
+            .start_login_input(String::from("openai"), false);
+        type_str(&mut sim, "secret-key");
+        surfaces.push(("login prompt after the change", 80, 12, sim, false));
+        let mut sim = dark_sim();
+        type_str(&mut sim, "parked draft");
+        sim.model_mut()
+            .start_login_input(String::from("openai"), false);
+        sim.model_mut().install_palette(light_palette());
+        sim.model_mut().finish_login_input(false);
+        surfaces.push(("parked draft after login", 80, 12, sim, false));
+
+        let mut failed = Vec::new();
+        for (name, width, height, mut sim, change) in surfaces {
+            if change {
+                sim.model_mut().install_palette(light_palette());
+            }
+            if let Some(found) = unreadable_text(&mut sim, width, height) {
+                failed.push(format!("{name}: {found}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "unreadable surfaces:\n{}",
+            failed.join("\n")
+        );
+    }
+
+    #[test]
+    fn stored_widgets_change_color_with_the_theme() {
+        let widget_colors = |sim: &mut Sim| {
+            let buf = sim.capture_frame(80, 12).clone();
+            plain_text_cells(&buf, 80, 12)
+                .into_iter()
+                .filter(|(ch, _)| !"─".contains(*ch))
+                .map(|(ch, cell)| (ch, cell.fg.0))
+                .collect::<Vec<_>>()
+        };
+        let dark_palette = FtuiPalette::from_theme(&crate::theme::Theme::dark());
+        let mut sim = dark_sim();
+        sim.model_mut().install_palette(dark_palette);
+        send_usage_board(&mut sim);
+        let dark = widget_colors(&mut sim);
+        assert!(dark.iter().any(|(ch, _)| *ch == 'l'), "the widget draws");
+
+        sim.model_mut().install_palette(light_palette());
+        let buf = sim.capture_frame(80, 12).clone();
+        let widget_cells: Vec<_> = plain_text_cells(&buf, 80, 12)
+            .into_iter()
+            .filter(|(ch, _)| "lowmidhighplainredgreenyellowgrey".contains(*ch))
+            .collect();
+        assert!(!widget_cells.is_empty(), "the widget draws");
+        let bad: Vec<_> = widget_cells
+            .iter()
+            .filter(|(_, cell)| contrast_with_white(cell.fg) < LIGHT_MIN_CONTRAST)
+            .map(|(ch, cell)| (*ch, cell.fg))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "widget cells with a dark-theme color: {bad:?}"
+        );
+
+        sim.model_mut().install_palette(dark_palette);
+        assert_eq!(
+            widget_colors(&mut sim),
+            dark,
+            "back to dark gives the first colors"
+        );
+    }
+
+    #[test]
+    fn the_light_scheme_is_readable_on_white() {
+        for (name, color) in colors::LIGHT.text_colors() {
+            assert!(
+                contrast_with_white(color) >= LIGHT_MIN_CONTRAST,
+                "{name}: {color:?}"
+            );
+        }
+        // The colors the built-in light theme defines for text.
+        let palette = FtuiPalette::from_theme(&crate::theme::Theme::light());
+        for (name, color) in [
+            ("accent", palette.accent),
+            ("muted", palette.muted),
+            ("error", palette.error),
+            ("warning", palette.warning),
+            ("text", palette.text),
+            ("model", palette.model),
+        ] {
+            assert!(
+                contrast_with_white(color) >= LIGHT_MIN_CONTRAST,
+                "{name}: {color:?}"
+            );
+        }
+        assert!(palette.light);
+        assert!(!colors::LIGHT.dim, "light text is not dim");
+        // The dark scheme is what the stack always drew.
+        assert_eq!(colors::DARK.text, ftui::PackedRgba::WHITE);
+        assert!(!FtuiPalette::from_theme(&crate::theme::Theme::dark()).light);
+    }
+
+    #[test]
+    fn the_dark_theme_frame_is_unchanged() {
+        let mut sim = styled_sim(false);
+        let buf = sim.capture_frame(80, 40).clone();
+        let cells = plain_text_cells(&buf, 80, 40);
+        let dim = ftui::render::cell::StyleFlags::DIM;
+        assert!(
+            cells
+                .iter()
+                .any(|(_, cell)| cell.fg == ftui::PackedRgba::WHITE),
+            "plain text is white"
+        );
+        assert!(
+            cells.iter().any(|(_, cell)| cell.attrs.has_flag(dim)),
+            "dim stays"
+        );
+        assert!(
+            cells
+                .iter()
+                .any(|(_, cell)| cell.fg == ftui::PackedRgba::rgb(230, 180, 80)),
+            "inline code keeps its color"
+        );
+        // A report for the dark scheme changes nothing either.
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        assert!(sim.capture_frame(80, 40).clone() == buf, "frame changed");
+    }
+
+    /// Relative luminance (WCAG).
+    fn luminance(color: ftui::PackedRgba) -> f64 {
+        let channel = |value: u8| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.0722_f64.mul_add(
+            channel(color.b()),
+            0.2126_f64.mul_add(channel(color.r()), 0.7152 * channel(color.g())),
+        )
+    }
+
+    fn contrast_between(a: ftui::PackedRgba, b: ftui::PackedRgba) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn the_table_colors_are_readable_on_their_own_background() {
+        for (name, fg, bg, least) in colors::LIGHT.table_pairs() {
+            assert!(
+                contrast_between(fg, bg) >= least,
+                "{name}: {fg:?} on {bg:?}"
+            );
+        }
+        for bg in [
+            colors::LIGHT.table_base_bg,
+            colors::LIGHT.table_alt_bg,
+            colors::LIGHT.table_header_bg,
+        ] {
+            assert!(luminance(bg) > 0.7, "{bg:?} is not light");
+        }
+    }
+
+    #[test]
+    fn markdown_tables_are_light_in_the_light_theme() {
+        // The first cell of each kind: header "a", rows "1" and "3".
+        let cells = |sim: &mut ProgramSimulator<PiFtuiModel>| {
+            let buf = sim.capture_frame(80, 40).clone();
+            let mut found = std::collections::BTreeMap::new();
+            for y in 0..40 {
+                for x in 0..80 {
+                    if let Some(cell) = buf.get(x, y)
+                        && let Some(ch) = cell.content.as_char()
+                        && "a1356".contains(ch)
+                        && cell.bg != ftui::PackedRgba::TRANSPARENT
+                    {
+                        found.entry(ch).or_insert(*cell);
+                    }
+                }
+            }
+            (buf, found)
+        };
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        finish_turn(
+            &mut sim,
+            "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n",
+        );
+        let (dark_buf, dark) = cells(&mut sim);
+        assert!(dark.len() >= 3, "the table is drawn: {dark:?}");
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        let (_, light) = cells(&mut sim);
+        for ch in ['a', '1', '3'] {
+            let cell = light.get(&ch).unwrap_or_else(|| panic!("cell {ch}"));
+            assert!(luminance(cell.bg) > 0.7, "{ch}: background {:?}", cell.bg);
+            assert!(
+                contrast_between(cell.fg, cell.bg) >= LIGHT_MIN_CONTRAST,
+                "{ch}: {:?} on {:?}",
+                cell.fg,
+                cell.bg
+            );
+        }
+        let (header, row, alternate) = (light[&'a'].bg, light[&'1'].bg, light[&'3'].bg);
+        assert!(
+            header != row && row != alternate && header != alternate,
+            "header {header:?}, row {row:?}, alternate {alternate:?}"
+        );
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Dark));
+        let (back, _) = cells(&mut sim);
+        assert!(back == dark_buf, "the dark frame changed");
+    }
+
+    #[test]
+    fn the_same_report_twice_changes_nothing() {
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        finish_turn(&mut sim, "an answer");
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        assert_eq!(sim.model().palette.accent, light_accent());
+        let _ = sim.model().conversation_text(TEST_BODY_WIDTH);
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+        let _ = sim.model().conversation_text(TEST_BODY_WIDTH);
+        let (rendered, reused) = sim.model().render_stats.get();
+        assert_eq!((rendered, reused), (0, sim.model().transcript.len()));
+    }
+
+    #[test]
+    fn a_report_during_a_turn_changes_colors() {
+        let (_agent_tx, _submit_rx, mut sim) = follow_sim();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta("partial".into())));
+        assert_eq!(sim.model().state, AgentUiState::Working);
+
+        sim.send(PiFtuiMsg::SystemTheme(TerminalBackground::Light));
+
+        assert_eq!(sim.model().palette.accent, light_accent());
+        assert_eq!(sim.model().state, AgentUiState::Working, "the turn runs on");
+        sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(" more".into())));
+        assert_eq!(sim.model().state, AgentUiState::Working);
+    }
+
+    #[test]
+    fn a_new_report_count_wakes_the_ui_once() {
+        use crossterm::event::{ColorScheme, ColorSchemeReport};
+        let report = |scheme, count| Some(ColorSchemeReport { scheme, count });
+        let mut last = 0;
+        assert_eq!(next_system_theme(&mut last, None), None);
+        assert_eq!(
+            next_system_theme(&mut last, report(ColorScheme::Light, 1)),
+            Some(TerminalBackground::Light)
+        );
+        assert_eq!(
+            next_system_theme(&mut last, report(ColorScheme::Light, 1)),
+            None,
+            "the same count is not new"
+        );
+        assert_eq!(
+            next_system_theme(&mut last, report(ColorScheme::Dark, 2)),
+            Some(TerminalBackground::Dark)
+        );
+    }
+
+    #[test]
+    fn the_report_subscription_runs_only_while_following() {
+        let (_tx, plain) = new_model();
+        let base = plain.subscriptions().len();
+        let (_tx, model) = new_model();
+        let model = model.with_follow_system(true);
+        assert_eq!(model.subscriptions().len(), base + 1);
+        assert_eq!(model.with_follow_system(false).subscriptions().len(), base);
+    }
+
+    #[test]
+    fn suspend_and_editor_switch_reports_off_and_on() {
+        struct Log<'a>(&'a std::cell::RefCell<Vec<String>>);
+        impl std::io::Write for Log<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .borrow_mut()
+                    .push(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let calls = std::cell::RefCell::new(Vec::new());
+        let note = |what: &str| calls.borrow_mut().push(what.to_string());
+
+        release_for_handoff(
+            &mut Log(&calls),
+            true,
+            || {
+                note("raw-off");
+                Ok(())
+            },
+            || {
+                note("native-off");
+                Ok(())
+            },
+        )
+        .expect("release");
+        assert_eq!(calls.borrow()[0], THEME_REPORTS_OFF, "off before raw ends");
+        assert_eq!(calls.borrow()[1], "raw-off");
+
+        calls.borrow_mut().clear();
+        reacquire_after_handoff(
+            &mut Log(&calls),
+            true,
+            true,
+            || {
+                note("raw-on");
+                Ok(())
+            },
+            || {
+                note("native-on");
+                Ok(())
+            },
+            || {
+                note("size");
+                Ok((100, 30))
+            },
+        )
+        .expect("reacquire");
+        let calls = calls.borrow();
+        assert_eq!(calls[0], "raw-on");
+        assert_eq!(calls.last().map(String::as_str), Some(THEME_REPORTS_ON));
+        assert!(calls.iter().position(|c| c == "size") < Some(calls.len() - 1));
+    }
+
+    #[test]
+    fn reports_start_with_the_ui_and_stop_when_it_ends() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        assert_eq!(sim.model().theme_writes, vec![THEME_REPORTS_ON]);
+        let _ = sim.model_mut().on_shutdown();
+        assert_eq!(
+            sim.model().theme_writes,
+            vec![THEME_REPORTS_ON, THEME_REPORTS_OFF]
+        );
+        let _ = sim.model_mut().on_shutdown();
+        assert_eq!(sim.model().theme_writes.len(), 2, "off is written once");
     }
 
     #[test]
@@ -29418,7 +30951,8 @@ mod tests {
         type_str(&mut sim, "/theme");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert!(sim.model().picker.is_some(), "picker did not open");
-        assert_eq!(sim.model().picker.as_ref().unwrap().selected, 0);
+        // `system` is first; a named theme starts on `dark` after it.
+        assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
 
         // Plain 'j' and 'down' should not navigate because selectDown was
         // overridden; the unbound 'j' types into the filter instead (gh #244).
@@ -33298,7 +34832,7 @@ mod tests {
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let items = sim.model().picker.as_ref().expect("picker").items.clone();
         assert!(
-            items.starts_with(&["dark", "light", "solarized"].map(String::from)),
+            items.starts_with(&["system", "dark", "light", "solarized"].map(String::from)),
             "{items:?}"
         );
         assert!(items.contains(&String::from("ocean")), "{items:?}");

@@ -53,10 +53,11 @@ else
   export RPI_MANUAL_THEME=1
 fi
 
+# Theme reports must be off after a crash too, or they reach the shell as text.
+reset='\033[?2031l'
 if [[ ${RPI_STEADY_CURSOR:-1} == 1 ]]; then
   printf '\033[6 q' >&2
-  trap "printf '\\033[0 q' >&2" EXIT
-  "$bin" "$@"
-else
-  exec "$bin" "$@"
+  reset+='\033[0 q'
 fi
+trap 'printf "%b" "$reset" >&2' EXIT
+"$bin" "$@"
