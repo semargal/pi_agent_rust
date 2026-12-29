@@ -3021,7 +3021,11 @@ mod tests {
         let error = select_default(&config, &registry).expect_err("not registered yet");
         assert!(is_unresolved_default_model(&error), "{error}");
 
-        registry.merge_entries(vec![test_model_entry("claude-opus-5-6", "claude-code", true)]);
+        registry.merge_entries(vec![test_model_entry(
+            "claude-opus-5-6",
+            "claude-code",
+            true,
+        )]);
         let selection = select_default(&config, &registry).expect("registered later");
         assert_eq!(selection.model_entry.model.provider, "claude-code");
         assert_eq!(selection.model_entry.model.id, "claude-opus-5-6");
@@ -3045,10 +3049,16 @@ mod tests {
                 "{stage}: {text}"
             );
             assert!(text.contains("--list-models"), "{stage}: {text}");
-            registry.merge_entries(vec![test_model_entry("claude-opus-5-6", "claude-code", true)]);
+            registry.merge_entries(vec![test_model_entry(
+                "claude-opus-5-6",
+                "claude-code",
+                true,
+            )]);
         }
         // Other startup errors are not mistaken for it.
-        assert!(!is_unresolved_default_model(&anyhow::anyhow!("model not found")));
+        assert!(!is_unresolved_default_model(&anyhow::anyhow!(
+            "model not found"
+        )));
     }
 
     #[test]

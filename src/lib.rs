@@ -152,9 +152,9 @@ pub mod buffer_shim;
 #[doc(hidden)]
 pub mod checkpoint;
 #[doc(hidden)]
-pub mod cli;
-#[doc(hidden)]
 pub mod claude_code;
+#[doc(hidden)]
+pub mod cli;
 #[doc(hidden)]
 pub mod commit_split;
 #[doc(hidden)]

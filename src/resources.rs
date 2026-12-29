@@ -3248,9 +3248,18 @@ mod tests {
             source: "user".to_string(),
             file_path: PathBuf::from("/tmp/review.md"),
         });
-        assert_eq!(resources.skill_command_for_name("/review a.rs"), "/review a.rs");
-        assert_eq!(resources.expand_typed_input("/review a.rs"), "Review a.rs carefully");
-        assert_eq!(resources.skill_command_for_name("/xp a.rs"), "/skill:xp a.rs");
+        assert_eq!(
+            resources.skill_command_for_name("/review a.rs"),
+            "/review a.rs"
+        );
+        assert_eq!(
+            resources.expand_typed_input("/review a.rs"),
+            "Review a.rs carefully"
+        );
+        assert_eq!(
+            resources.skill_command_for_name("/xp a.rs"),
+            "/skill:xp a.rs"
+        );
     }
 
     #[test]

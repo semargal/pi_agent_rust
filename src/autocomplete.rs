@@ -1516,8 +1516,9 @@ mod tests {
 
         // `/review` is a built-in command, so the skill needs its long form.
         let resp = provider.suggest("/rev", 4);
-        assert!(resp.items.iter().any(|item| item.insert == "/review"
-            && item.kind == AutocompleteItemKind::SlashCommand));
+        assert!(resp.items.iter().any(
+            |item| item.insert == "/review" && item.kind == AutocompleteItemKind::SlashCommand
+        ));
         assert_eq!(skill_inserts(&mut provider, "/rev"), ["/skill:review"]);
         // An extension command or a prompt template also owns its name.
         assert_eq!(skill_inserts(&mut provider, "/dep"), ["/skill:deploy"]);

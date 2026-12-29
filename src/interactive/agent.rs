@@ -5020,7 +5020,8 @@ After approving access in the browser, press Enter in Pi to complete login."
         let message_for_agent = if file_refs.is_empty() {
             self.resources.expand_typed_input(&message_owned)
         } else {
-            self.resources.expand_typed_input(message_without_refs.trim())
+            self.resources
+                .expand_typed_input(message_without_refs.trim())
         };
 
         if !file_refs.is_empty() {

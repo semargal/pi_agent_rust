@@ -152,7 +152,11 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ftui::{GraphemePool, MouseEventKind::{Down, Drag as Move, Up}, text::Text};
+    use ftui::{
+        GraphemePool,
+        MouseEventKind::{Down, Drag as Move, Up},
+        text::Text,
+    };
 
     const AREA: Rect = Rect::new(0, 1, 20, 4);
 

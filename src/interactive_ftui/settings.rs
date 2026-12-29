@@ -427,9 +427,19 @@ impl SettingsController {
                     && !has("defaultModel")
             });
         let (provider_key, model_key, stale_provider, stale_model) = if snake {
-            ("default_provider", "default_model", "defaultProvider", "defaultModel")
+            (
+                "default_provider",
+                "default_model",
+                "defaultProvider",
+                "defaultModel",
+            )
         } else {
-            ("defaultProvider", "defaultModel", "default_provider", "default_model")
+            (
+                "defaultProvider",
+                "defaultModel",
+                "default_provider",
+                "default_model",
+            )
         };
         Config::patch_settings_to_path(
             &self.model_path,
@@ -489,8 +499,7 @@ impl SettingsController {
             autocomplete_rows: usize::try_from(self.config.autocomplete_max_visible.unwrap_or(8))
                 .unwrap_or(8)
                 .clamp(1, 20),
-            helix_keys: super::helix::parse_setting(self.config.editor_mode.as_deref())
-                == Ok(true),
+            helix_keys: super::helix::parse_setting(self.config.editor_mode.as_deref()) == Ok(true),
             suggest_next: self.config.prompt_suggestions_enabled(),
             claude_provider: self.config.claude_code_provider_enabled(),
         }
@@ -1065,9 +1074,20 @@ mod tests {
         let mut handle = handle();
         let mut settings = SettingsController::new(Config::default(), project.clone(), &handle)
             .with_model_path(user.clone());
-        assert_eq!(settings.snapshot(&handle).value(SettingsKey::InputKeys), "normal");
-        assert_eq!(settings.snapshot(&handle).value(SettingsKey::SuggestNext), "off");
-        assert_eq!(settings.snapshot(&handle).value(SettingsKey::ClaudeProvider), "off");
+        assert_eq!(
+            settings.snapshot(&handle).value(SettingsKey::InputKeys),
+            "normal"
+        );
+        assert_eq!(
+            settings.snapshot(&handle).value(SettingsKey::SuggestNext),
+            "off"
+        );
+        assert_eq!(
+            settings
+                .snapshot(&handle)
+                .value(SettingsKey::ClaudeProvider),
+            "off"
+        );
         for (key, value) in [
             (SettingsKey::InputKeys, "normal"),
             (SettingsKey::SuggestNext, "off"),
@@ -1083,49 +1103,71 @@ mod tests {
         assert!(!loaded.prompt_suggestions_enabled());
         assert!(loaded.claude_code_provider_enabled());
         assert_eq!(raw["pluginOptions"]["keep"], 1);
-        assert!(!project.exists(), "personal choices never go to the project file");
+        assert!(
+            !project.exists(),
+            "personal choices never go to the project file"
+        );
         let snapshot = settings
             .apply(&mut handle, SettingsKey::InputKeys, "helix")
             .expect("helix");
         assert!(snapshot.helix_keys);
-        assert!(settings.apply(&mut handle, SettingsKey::InputKeys, "vim").is_err());
+        assert!(
+            settings
+                .apply(&mut handle, SettingsKey::InputKeys, "vim")
+                .is_err()
+        );
     }
 
     #[test]
     fn the_first_start_save_writes_only_the_shown_keys_and_the_offered_mark() {
         let temp = tempfile::tempdir().expect("tempdir");
         let user = temp.path().join("user.json");
-        std::fs::write(&user, r#"{"theme":"light","optionsOffered":0,"hideThinkingBlock":true}"#)
-            .expect("seed");
+        std::fs::write(
+            &user,
+            r#"{"theme":"light","optionsOffered":0,"hideThinkingBlock":true}"#,
+        )
+        .expect("seed");
         let mut handle = handle();
-        let mut settings =
-            SettingsController::new(Config::default(), user.clone(), &handle);
+        let mut settings = SettingsController::new(Config::default(), user.clone(), &handle);
         let (snapshot, error) = settings.save_first_start(
             &mut handle,
-            &[(SettingsKey::InputKeys, "helix"), (SettingsKey::SuggestNext, "off")],
+            &[
+                (SettingsKey::InputKeys, "helix"),
+                (SettingsKey::SuggestNext, "off"),
+            ],
         );
         assert!(error.is_none());
         assert!(snapshot.helix_keys && !snapshot.suggest_next);
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&user).expect("saved")).expect("JSON");
         let loaded: Config = serde_json::from_value(raw.clone()).expect("no duplicate aliases");
-        assert_eq!(loaded.options_offered, Some(super::super::options::OFFER_VERSION));
+        assert_eq!(
+            loaded.options_offered,
+            Some(super::super::options::OFFER_VERSION)
+        );
         assert_eq!(loaded.editor_mode.as_deref(), Some("helix"));
         assert_eq!(loaded.prompt_suggestions, Some(false));
-        assert!(raw.get("claude_code_provider").is_none(), "unshown keys stay unwritten");
+        assert!(
+            raw.get("claude_code_provider").is_none(),
+            "unshown keys stay unwritten"
+        );
         assert_eq!(raw["theme"], "light");
         assert_eq!(raw["hideThinkingBlock"], true);
         assert!(raw.get("optionsOffered").is_none());
     }
 
-    fn user_file_after_clear(seed: serde_json::Value, own_extension: bool) -> (bool, serde_json::Value) {
+    fn user_file_after_clear(
+        seed: serde_json::Value,
+        own_extension: bool,
+    ) -> (bool, serde_json::Value) {
         let temp = tempfile::tempdir().expect("tempdir");
         let user = temp.path().join("user.json");
         std::fs::write(&user, seed.to_string()).expect("seed");
         let handle = handle();
         let mut settings = SettingsController::new(Config::default(), user.clone(), &handle);
         let cleared = settings.clear_claude_default(own_extension).expect("clear");
-        let raw = serde_json::from_str(&std::fs::read_to_string(&user).expect("file")).expect("JSON");
+        let raw =
+            serde_json::from_str(&std::fs::read_to_string(&user).expect("file")).expect("JSON");
         (cleared, raw)
     }
 
@@ -1139,17 +1181,23 @@ mod tests {
         ] {
             let (cleared, raw) = user_file_after_clear(seed.clone(), false);
             assert!(cleared, "{seed}");
-            assert_eq!(raw, serde_json::json!({"theme":"x"}), "only the default keys go: {seed}");
+            assert_eq!(
+                raw,
+                serde_json::json!({"theme":"x"}),
+                "only the default keys go: {seed}"
+            );
         }
     }
 
     #[test]
     fn turning_claude_off_keeps_another_providers_default_and_an_own_extensions_default() {
-        let other = serde_json::json!({"defaultProvider":"openai","defaultModel":"gpt-x","theme":"x"});
+        let other =
+            serde_json::json!({"defaultProvider":"openai","defaultModel":"gpt-x","theme":"x"});
         let (cleared, raw) = user_file_after_clear(other.clone(), false);
         assert!(!cleared);
         assert_eq!(raw, other);
-        let claude = serde_json::json!({"defaultProvider":"claude-code","defaultModel":"claude-opus-5-5"});
+        let claude =
+            serde_json::json!({"defaultProvider":"claude-code","defaultModel":"claude-opus-5-5"});
         let (cleared, raw) = user_file_after_clear(claude.clone(), true);
         assert!(!cleared, "the user's own extension still provides it");
         assert_eq!(raw, claude);
@@ -1158,7 +1206,10 @@ mod tests {
         let mut settings =
             SettingsController::new(Config::default(), temp.path().join("none.json"), &handle);
         assert!(!settings.clear_claude_default(false).expect("no file"));
-        assert!(!temp.path().join("none.json").exists(), "no file, nothing written");
+        assert!(
+            !temp.path().join("none.json").exists(),
+            "no file, nothing written"
+        );
     }
 
     #[test]
@@ -1166,8 +1217,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let user = temp.path().join("user.json");
         let mut handle = handle();
-        let mut settings =
-            SettingsController::new(Config::default(), user.clone(), &handle);
+        let mut settings = SettingsController::new(Config::default(), user.clone(), &handle);
         let (snapshot, error) = settings.save_first_start(&mut handle, &[]);
         assert!(error.is_none());
         assert!(!snapshot.helix_keys && !snapshot.suggest_next && !snapshot.claude_provider);
@@ -1187,7 +1237,11 @@ mod tests {
             settings.save_first_start(&mut handle, &[(SettingsKey::SuggestNext, "on")]);
         assert!(error.is_some(), "the failure is reported");
         assert!(snapshot.suggest_next, "the choice works in this session");
-        assert_eq!(settings.config().options_offered, Some(1), "no second offer this run");
+        assert_eq!(
+            settings.config().options_offered,
+            Some(1),
+            "no second offer this run"
+        );
     }
 
     #[test]

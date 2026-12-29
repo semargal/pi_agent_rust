@@ -193,7 +193,9 @@ fn has_rm_part(text: &str) -> bool {
 fn is_rm_word(word: &str) -> bool {
     if let Some(long) = word.strip_prefix("--") {
         // `--rm` (docker) is not rm; `--option=rm` is.
-        return long.split_once('=').is_some_and(|(_, value)| has_rm_part(value));
+        return long
+            .split_once('=')
+            .is_some_and(|(_, value)| has_rm_part(value));
     }
     if word.starts_with('-') {
         // `env -S'rm -rf /'` arrives as `-srm`.
@@ -228,7 +230,9 @@ pub(super) fn classify_recursive_delete(lower: &str) -> bool {
             continue;
         }
         // Only rm's own letters; `-printf` is not an rm option.
-        let end = name.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(name.len());
+        let end = name
+            .find(|c: char| !c.is_ascii_lowercase())
+            .unwrap_or(name.len());
         let letters = &name[..end];
         if letters.chars().all(|c| "rfivdpwx".contains(c)) {
             recursive |= letters.contains('r');
@@ -243,8 +247,10 @@ pub(super) fn classify_recursive_delete(lower: &str) -> bool {
     // `rm -rf /*` and `rm -rf /.`.
     words.iter().any(|w| {
         // `--` is a root delete too: rm treats it as end-of-options.
-        matches!(*w, "/" | "/*" | "/." | "--" | "--no-preserve-root" | "~" | "$home" | "${home}")
-            || w.starts_with("~/")
+        matches!(
+            *w,
+            "/" | "/*" | "/." | "--" | "--no-preserve-root" | "~" | "$home" | "${home}"
+        ) || w.starts_with("~/")
     })
 }
 

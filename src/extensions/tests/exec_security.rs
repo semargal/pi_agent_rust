@@ -353,7 +353,12 @@ fn real_recursive_deletes_stay_blocked() {
 
 #[test]
 fn a_target_before_a_separator_is_found() {
-    let lines = ["rm -rf /; echo", "rm -rf /&&ls", "(rm -rf /)", "rm -rf /|cat"];
+    let lines = [
+        "rm -rf /; echo",
+        "rm -rf /&&ls",
+        "(rm -rf /)",
+        "rm -rf /|cat",
+    ];
     let missed: Vec<_> = lines.iter().filter(|l| !is_recursive_delete(l)).collect();
     assert!(missed.is_empty(), "not classified: {missed:?}");
 }

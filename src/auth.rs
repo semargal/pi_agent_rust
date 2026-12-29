@@ -900,7 +900,7 @@ fn open_auth_directory_nofollow(path: &Path, create: bool) -> std::io::Result<Fi
                             auth_directory_flags(pending.is_empty()),
                             rustix::fs::Mode::empty(),
                         )
-                            .map_err(std::io::Error::from)?,
+                        .map_err(std::io::Error::from)?,
                     );
                 }
                 continue;
@@ -9025,7 +9025,10 @@ mod tests {
         fs::create_dir_all(real.join("agent")).expect("create dirs");
         symlink(&real, dir.path().join("mid")).expect("middle link");
         symlink(real.join("agent"), dir.path().join("last")).expect("last link");
-        for path in [dir.path().join("mid").join("agent"), dir.path().join("last")] {
+        for path in [
+            dir.path().join("mid").join("agent"),
+            dir.path().join("last"),
+        ] {
             for create in [false, true] {
                 assert!(
                     open_auth_directory_nofollow(&path, create).is_err(),

@@ -80,8 +80,8 @@ pub mod session_pins;
 mod settings;
 mod suggest;
 mod textarea;
-mod transcript_drag;
 pub mod tool_progress;
+mod transcript_drag;
 mod workspace_commands;
 
 pub use goal_control::RestoredInput;
@@ -1608,9 +1608,11 @@ fn picker_model_matches(query: &str, id: &str, item: &str, info: Option<&ModelPi
         if term.starts_with('#') {
             return match term.to_ascii_lowercase().as_str() {
                 "#image" => info.is_some_and(|row| row.images),
-                "#think" => info.is_some_and(|row| row.levels.iter().any(|level| {
-                    *level != crate::model::ThinkingLevel::Off
-                })),
+                "#think" => info.is_some_and(|row| {
+                    row.levels
+                        .iter()
+                        .any(|level| *level != crate::model::ThinkingLevel::Off)
+                }),
                 "#free" => id.ends_with("-free") || id.ends_with(":free"),
                 "#local" => id.split_once('/').is_some_and(|(provider, _)| {
                     crate::provider_metadata::provider_is_keyless_local(provider)
@@ -3212,9 +3214,7 @@ impl PiFtuiModel {
     }
 
     fn new_input_editor() -> TextArea {
-        TextArea::new()
-            .with_focus(true)
-            .with_soft_wrap(true)
+        TextArea::new().with_focus(true).with_soft_wrap(true)
     }
 
     /// Every Some notification starts a new driver login, even for the same
@@ -3595,7 +3595,8 @@ impl PiFtuiModel {
             }
             Some(AppAction::SelectDown) => {
                 if let Some(picker) = self.picker.as_mut() {
-                    picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+                    picker.selected =
+                        (picker.selected + 1).min(picker.items.len().saturating_sub(1));
                 }
             }
             Some(AppAction::SelectConfirm) => self.finish_first_start(true),
@@ -3865,7 +3866,10 @@ impl PiFtuiModel {
 
     fn set_model_catalog(&mut self, rows: Vec<ModelPickerInfo>) {
         self.available_models = rows.iter().map(|row| row.id.clone()).collect();
-        self.model_names = rows.iter().map(|row| (row.id.clone(), row.name.clone())).collect();
+        self.model_names = rows
+            .iter()
+            .map(|row| (row.id.clone(), row.name.clone()))
+            .collect();
         self.model_info = Arc::new(rows.into_iter().map(|row| (row.id.clone(), row)).collect());
     }
 
@@ -4351,15 +4355,12 @@ impl PiFtuiModel {
             && self.active_ext.is_none()
             && self.login_pending.is_none()
             && (self.history_cursor.is_some()
-                || self
-                    .input
-                    .visual_line_count_up_to(
-                        self.input
-                            .rendered_width()
-                            .unwrap_or_else(|| self.term.0.saturating_sub(input_gutter(self.term.0))),
-                        2,
-                    )
-                    == 1)
+                || self.input.visual_line_count_up_to(
+                    self.input
+                        .rendered_width()
+                        .unwrap_or_else(|| self.term.0.saturating_sub(input_gutter(self.term.0))),
+                    2,
+                ) == 1)
     }
 
     /// Show the next-older prompt (staying on the oldest).
@@ -8411,8 +8412,10 @@ impl PiFtuiModel {
             && self.input.text().len() == before.0 + helix::INSERT_ESCAPE[0].len_utf8()
             && self.input.replacement_generation() == before.1
         {
-            self.escape_chord
-                .arm(self.input.cursor_byte(), self.input.replacement_generation());
+            self.escape_chord.arm(
+                self.input.cursor_byte(),
+                self.input.replacement_generation(),
+            );
         }
         cmd
     }
@@ -8425,7 +8428,10 @@ impl PiFtuiModel {
         if self.suspending && matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)) {
             return Cmd::none();
         }
-        if matches!(event, Event::Resize { .. } | Event::Key(_) | Event::Paste(_)) {
+        if matches!(
+            event,
+            Event::Resize { .. } | Event::Key(_) | Event::Paste(_)
+        ) {
             self.transcript_drag.get_mut().clear();
         }
         if self.handle_browser_term(event) {
@@ -9169,7 +9175,9 @@ impl PiFtuiModel {
                                 self.set_error_banner(outcome);
                             }
                         }
-                    } else if self.editor_mouse_active() && self.input.handle_event(&Event::Mouse(local)) {
+                    } else if self.editor_mouse_active()
+                        && self.input.handle_event(&Event::Mouse(local))
+                    {
                         self.maybe_trigger_autocomplete();
                     }
                 }
@@ -10593,7 +10601,9 @@ impl Model for PiFtuiModel {
             self.publish_web_frame(frame, scope.as_ref());
             self.render_local_web_panel(frame);
         }
-        if self.web_sensitive_surface() || self.web_remote.as_ref().is_some_and(|web| web.panel_open) {
+        if self.web_sensitive_surface()
+            || self.web_remote.as_ref().is_some_and(|web| web.panel_open)
+        {
             self.transcript_drag.borrow_mut().clear();
         }
         self.rendered_frame_height.set(frame.height());
@@ -10916,7 +10926,10 @@ impl PiFtuiModel {
             if self.mouse && !self.web_sensitive_surface() {
                 let end = (offset + visible).min(total_lines);
                 self.transcript_drag.borrow_mut().paint(
-                    frame, regions.body, &body_text.lines()[offset..end], offset,
+                    frame,
+                    regions.body,
+                    &body_text.lines()[offset..end],
+                    offset,
                 );
             }
             from_tail
@@ -10990,12 +11003,7 @@ impl PiFtuiModel {
                         )]
                     }
                 } else {
-                    render_compact_status(
-                        snapshot,
-                        width,
-                        &self.palette,
-                        self.editor_mode_label(),
-                    )
+                    render_compact_status(snapshot, width, &self.palette, self.editor_mode_label())
                 }
             });
         if scope.is_some_and(|scope| {
@@ -11101,7 +11109,13 @@ impl PiFtuiModel {
                 PROMPT_SYMBOL,
                 ftui::Style::new().fg(self.palette.accent),
             )]))
-            .render(Rect { height: gutter.height.min(1), ..gutter }, frame);
+            .render(
+                Rect {
+                    height: gutter.height.min(1),
+                    ..gutter
+                },
+                frame,
+            );
         }
 
         // Only temporary controls need a row below the panels.
@@ -14932,10 +14946,10 @@ fn render_compact_status(
             "░".repeat(5 - filled)
         );
         // The size is the first detail to go once the bar no longer has room.
-        let label = (snapshot.context_window > 0).then(|| {
-            format!(" {}", compact_token_count(snapshot.context_window))
-        });
-        size = label.filter(|label| width >= display_width(&context) + display_width(label) + 6 + 11);
+        let label = (snapshot.context_window > 0)
+            .then(|| format!(" {}", compact_token_count(snapshot.context_window)));
+        size =
+            label.filter(|label| width >= display_width(&context) + display_width(label) + 6 + 11);
     }
     let context_width = display_width(&context) + size.as_deref().map_or(0, display_width);
     let model = sanitize(&snapshot.model);
@@ -14972,7 +14986,11 @@ fn render_compact_status(
     push(context, ftui::Style::new().fg(color), size);
     // Only if it fits: the label never pushes a later segment out of order.
     if let Some(label) = editor_mode {
-        push(label.to_string(), ftui::Style::new().bold().fg(palette.accent), None);
+        push(
+            label.to_string(),
+            ftui::Style::new().bold().fg(palette.accent),
+            None,
+        );
     }
     if !snapshot.mode.eq_ignore_ascii_case("act") {
         push(
@@ -16613,7 +16631,12 @@ pub fn run(
     // The default model is a user preference: the global file (or the explicit
     // override), whatever the workspace trust.
     let model_settings_path = if let Some(guard) = &session_options.workspace_trust_guard {
-        settings::settings_destination(guard.config_override(), guard.global_dir(), &bash_cwd, false)
+        settings::settings_destination(
+            guard.config_override(),
+            guard.global_dir(),
+            &bash_cwd,
+            false,
+        )
     } else {
         settings::settings_destination(
             crate::config::Config::config_path_override_from_env(&bash_cwd).as_deref(),
@@ -21455,7 +21478,10 @@ mod tests {
         assert_eq!(sim.model().input_rows(), MAX_INPUT_ROWS);
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[5..10], &["❯ second", "  third", "  fourth", "  fifth", ""]);
+        assert_eq!(
+            &rows[5..10],
+            &["❯ second", "  third", "  fourth", "  fifth", ""]
+        );
         assert_eq!(cursor, Some((2, 9)));
 
         // Six logical lines become five: the viewport's height stays capped,
@@ -21473,7 +21499,10 @@ mod tests {
         sim.model_mut().input.undo();
         let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[5..10], &["❯ second", "  third", "  fourth", "  fifth", ""]);
+        assert_eq!(
+            &rows[5..10],
+            &["❯ second", "  third", "  fourth", "  fifth", ""]
+        );
         assert_eq!(cursor, Some((2, 9)));
     }
 
@@ -21789,8 +21818,8 @@ mod tests {
             .expect("runtime");
         let directory = tempfile::tempdir().expect("tempdir");
         runtime.block_on(async {
-            let mut entry = crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0")
-                .expect("Morse entry");
+            let mut entry =
+                crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0").expect("Morse entry");
             entry.model.reasoning = true;
             entry.compat = Some(
                 serde_json::from_value(serde_json::json!({
@@ -21828,9 +21857,9 @@ mod tests {
                 false,
                 crate::compaction::ResolvedCompactionSettings::default(),
             );
-            session.set_model_registry(
-                crate::models::ModelRegistry::from_entries_for_tests(vec![entry]),
-            );
+            session.set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(vec![
+                entry,
+            ]));
             let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
                 session,
                 crate::sdk::EventListeners::default(),
@@ -21841,13 +21870,15 @@ mod tests {
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text == "Thinking level: fixed (always on)"
             ));
-            assert!(!run_set_thinking_command(
-                &mut handle,
-                no_prefs(),
-                Some(crate::model::ThinkingLevel::High),
-                &sender,
-            )
-            .await);
+            assert!(
+                !run_set_thinking_command(
+                    &mut handle,
+                    no_prefs(),
+                    Some(crate::model::ThinkingLevel::High),
+                    &sender,
+                )
+                .await
+            );
             assert!(matches!(
                 receiver.try_recv().unwrap(),
                 PiMsg::AgentError(text) if text.contains("fixed reasoning")
@@ -21857,7 +21888,10 @@ mod tests {
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text.contains("fixed (always on)")
             ));
-            assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::Off));
+            assert_eq!(
+                handle.thinking_level(),
+                Some(crate::model::ThinkingLevel::Off)
+            );
             assert_eq!(
                 handle
                     .with_session(|session| serde_json::to_value(&session.entries).unwrap())
@@ -22817,7 +22851,10 @@ mod tests {
         assert_eq!(model.streaming, "Partial reply\nsecond line");
         assert!(model.state == AgentUiState::Working);
         assert!(submit_rx.try_recv().is_err());
-        assert!(turn.control().snapshot().accepting_input, "the turn is not interrupted");
+        assert!(
+            turn.control().snapshot().accepting_input,
+            "the turn is not interrupted"
+        );
         drop(turn);
     }
 
@@ -23742,8 +23779,15 @@ mod tests {
 
             let (events, receiver) = mpsc::channel();
             assert!(
-                !run_set_model_command(&mut handle, no_prefs(), &provider, &model, thinking, &events)
-                    .await
+                !run_set_model_command(
+                    &mut handle,
+                    no_prefs(),
+                    &provider,
+                    &model,
+                    thinking,
+                    &events
+                )
+                .await
             );
             assert_eq!(handle.model(), original_model);
             assert_eq!(handle.thinking_level(), original_thinking);
@@ -36079,8 +36123,15 @@ mod tests {
                 panic!("explicit model names are validated by the driver");
             };
             assert!(
-                !run_set_model_command(&mut handle, no_prefs(), &provider, &model, thinking, &sender)
-                    .await,
+                !run_set_model_command(
+                    &mut handle,
+                    no_prefs(),
+                    &provider,
+                    &model,
+                    thinking,
+                    &sender
+                )
+                .await,
                 "a retired model cannot be installed from stale or explicit input"
             );
             let _ = handle.shutdown_owned_resources().await;
@@ -39688,7 +39739,10 @@ mod tests {
             skill_prompt(Some(&resources), false, &name, &args).as_deref(),
             Some("/skill:xp split it; then go")
         );
-        assert_eq!(skill_prompt(Some(&resources), false, "xp", "").as_deref(), Some("/skill:xp"));
+        assert_eq!(
+            skill_prompt(Some(&resources), false, "xp", "").as_deref(),
+            Some("/skill:xp")
+        );
         let (text, attachments) = prepare_prompt(
             "/xp split it; then go",
             Some(&resources),
@@ -40955,7 +41009,12 @@ mod tests {
     fn picker_catalog() -> Vec<ModelPickerInfo> {
         use crate::model::ThinkingLevel::{High, Low, Off};
         vec![
-            picker_info("anthropic/claude-opus-5", "Claude Opus", true, &[Off, Low, High]),
+            picker_info(
+                "anthropic/claude-opus-5",
+                "Claude Opus",
+                true,
+                &[Off, Low, High],
+            ),
             picker_info("anthropic/claude-haiku-5", "Claude Haiku", false, &[Off]),
             picker_info("openai/gpt-5-free", "GPT Five", true, &[Low, High]),
             picker_info("ollama/llama3", "Llama", false, &[Off]),
@@ -40972,7 +41031,11 @@ mod tests {
 
     fn shown_ids(model: &PiFtuiModel) -> Vec<String> {
         let picker = model.picker.as_ref().expect("picker open");
-        picker.shown.iter().map(|&i| picker.values[i].clone()).collect()
+        picker
+            .shown
+            .iter()
+            .map(|&i| picker.values[i].clone())
+            .collect()
     }
 
     #[test]
@@ -40993,8 +41056,14 @@ mod tests {
     fn each_hash_filter_and_an_unknown_tag() {
         let (mut model, _submit) = catalog_model();
         for (query, expected) in [
-            ("#image", vec!["anthropic/claude-opus-5", "openai/gpt-5-free"]),
-            ("#think", vec!["anthropic/claude-opus-5", "openai/gpt-5-free"]),
+            (
+                "#image",
+                vec!["anthropic/claude-opus-5", "openai/gpt-5-free"],
+            ),
+            (
+                "#think",
+                vec!["anthropic/claude-opus-5", "openai/gpt-5-free"],
+            ),
             ("#free", vec!["openai/gpt-5-free"]),
             ("#local", vec!["ollama/llama3"]),
             ("#IMAGE #free", vec!["openai/gpt-5-free"]),
@@ -41053,7 +41122,12 @@ mod tests {
         assert_eq!(hits("OPUS"), [2, 3]);
         assert_eq!(hits("gpt5"), Vec::<usize>::new());
         // Provider aliases still count: "grok" is an alias of xai.
-        assert!(picker_model_matches("grok", "xai/some-model", "xai/some-model", None));
+        assert!(picker_model_matches(
+            "grok",
+            "xai/some-model",
+            "xai/some-model",
+            None
+        ));
         // A word of punctuation only is compared raw, not matched to all.
         assert_eq!(hits("("), [1, 2]);
     }
@@ -41079,7 +41153,12 @@ mod tests {
         model.picker.as_mut().unwrap().push_query_str("claude");
         assert_eq!(shown_ids(&model).len(), 2);
         let mut refreshed = picker_catalog();
-        refreshed.push(picker_info("anthropic/claude-sonnet-5", "Claude Sonnet", false, &[]));
+        refreshed.push(picker_info(
+            "anthropic/claude-sonnet-5",
+            "Claude Sonnet",
+            false,
+            &[],
+        ));
         let _ = model.handle_agent(PiMsg::ModelCatalog(refreshed));
         assert_eq!(model.picker.as_ref().unwrap().query, "claude");
         assert_eq!(shown_ids(&model).len(), 3);
@@ -41181,7 +41260,12 @@ mod tests {
     fn think_lists_the_levels_of_the_model() {
         let (runtime, mut handle, entry) = thinking_handle(true);
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
-        runtime.block_on(run_set_thinking_command(&mut handle, no_prefs(), None, &agent_tx));
+        runtime.block_on(run_set_thinking_command(
+            &mut handle,
+            no_prefs(),
+            None,
+            &agent_tx,
+        ));
         let Ok(PiMsg::System(message)) = agent_rx.try_recv() else {
             panic!("no listing sent");
         };
@@ -41191,7 +41275,10 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        assert!(message.ends_with(&format!("Available: {levels}")), "{message}");
+        assert!(
+            message.ends_with(&format!("Available: {levels}")),
+            "{message}"
+        );
     }
 
     // ---- Helix editing mode (`editor_mode: "helix"`) ----
@@ -41227,7 +41314,9 @@ mod tests {
         );
         let session = crate::agent::AgentSession::new(
             agent,
-            Arc::new(asupersync::sync::Mutex::new(crate::session::Session::in_memory())),
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
             false,
             crate::compaction::ResolvedCompactionSettings::default(),
         );
@@ -41336,7 +41425,10 @@ mod tests {
     #[test]
     fn ui_only_commands_own_their_names() {
         for name in crate::interactive::UI_ONLY_COMMANDS {
-            assert!(routes_locally(name), "/{name} is not handled by the routing");
+            assert!(
+                routes_locally(name),
+                "/{name} is not handled by the routing"
+            );
         }
 
         // Every `"/name"` this file spells out and the routing handles must
@@ -41399,7 +41491,10 @@ mod tests {
         sim.inject_event(key(KeyCode::Char('k'), Modifiers::CTRL));
         assert_eq!(sim.model().input.text(), "");
         assert!(sim.model().editor_mode_label().is_none());
-        assert!(sim.model().shape_writes.is_empty(), "the cursor shape is untouched");
+        assert!(
+            sim.model().shape_writes.is_empty(),
+            "the cursor shape is untouched"
+        );
         let shown = buffer_text(sim.capture_frame(80, 10), 80, 10);
         assert!(!shown.contains("NOR") && !shown.contains("INS"), "{shown}");
     }
@@ -41449,15 +41544,31 @@ mod tests {
         type_str(&mut sim, "draft");
         tap(&mut sim, KeyCode::Escape);
         assert_eq!(hx_mode(&sim), helix::Mode::Normal);
-        assert!(control.snapshot().accepting_input, "the first Esc must not abort");
-        assert!(sim.model().transcript.iter().all(|entry| entry.text != "Aborting..."));
+        assert!(
+            control.snapshot().accepting_input,
+            "the first Esc must not abort"
+        );
+        assert!(
+            sim.model()
+                .transcript
+                .iter()
+                .all(|entry| entry.text != "Aborting...")
+        );
         // a half command: Esc clears it and still does not abort
         type_str(&mut sim, "3");
         tap(&mut sim, KeyCode::Escape);
         assert!(control.snapshot().accepting_input);
         tap(&mut sim, KeyCode::Escape);
-        assert!(!control.snapshot().accepting_input, "Esc in normal mode aborts");
-        assert!(sim.model().transcript.iter().any(|entry| entry.text == "Aborting..."));
+        assert!(
+            !control.snapshot().accepting_input,
+            "Esc in normal mode aborts"
+        );
+        assert!(
+            sim.model()
+                .transcript
+                .iter()
+                .any(|entry| entry.text == "Aborting...")
+        );
     }
 
     #[test]
@@ -41465,9 +41576,15 @@ mod tests {
         let mut sim = helix_sim();
         tap(&mut sim, KeyCode::Escape);
         assert_eq!(hx_mode(&sim), helix::Mode::Normal);
-        assert!(sim.model().last_idle_escape.is_none(), "insert -> normal is not an idle Esc");
+        assert!(
+            sim.model().last_idle_escape.is_none(),
+            "insert -> normal is not an idle Esc"
+        );
         tap(&mut sim, KeyCode::Escape);
-        assert!(sim.model().last_idle_escape.is_some(), "normal Esc on an empty draft is today's idle Esc");
+        assert!(
+            sim.model().last_idle_escape.is_some(),
+            "normal Esc on an empty draft is today's idle Esc"
+        );
         // with a draft the idle Esc does nothing, as before
         let mut sim = helix_sim();
         type_str(&mut sim, "text");
@@ -41512,7 +41629,11 @@ mod tests {
         assert!(sim.model().completion_visible());
         tap(&mut sim, KeyCode::Escape);
         assert!(!sim.model().autocomplete.open, "Esc closes the popup");
-        assert_eq!(hx_mode(&sim), helix::Mode::Insert, "and stays in insert mode");
+        assert_eq!(
+            hx_mode(&sim),
+            helix::Mode::Insert,
+            "and stays in insert mode"
+        );
         assert_eq!(sim.model().input.text(), "/he");
         tap(&mut sim, KeyCode::Escape);
         assert_eq!(hx_mode(&sim), helix::Mode::Normal);
@@ -41528,7 +41649,11 @@ mod tests {
         assert_eq!(sim.model().input.text(), "/he");
         tap(&mut sim, KeyCode::Escape);
         assert!(sim.model().picker.is_none());
-        assert_eq!(hx_mode(&sim), helix::Mode::Normal, "the mode did not change");
+        assert_eq!(
+            hx_mode(&sim),
+            helix::Mode::Normal,
+            "the mode did not change"
+        );
     }
 
     // 19
@@ -41539,7 +41664,11 @@ mod tests {
         assert_eq!(hx_mode(&sim), helix::Mode::Normal);
         sim.model_mut().login_pending = Some((String::from("provider"), false));
         type_str(&mut sim, "sk-dyw");
-        assert_eq!(sim.model().input.text(), "sk-dyw", "a secret is typed, never a command");
+        assert_eq!(
+            sim.model().input.text(),
+            "sk-dyw",
+            "a secret is typed, never a command"
+        );
         assert_eq!(sim.model().editor_mode_label(), Some("INS"));
         sim.model_mut().login_pending = None;
         sim.model_mut().input.set_text("abc");
@@ -41555,9 +41684,16 @@ mod tests {
         ))));
         assert!(sim.model().active_ask.is_some());
         type_str(&mut sim, "dw");
-        assert_eq!(sim.model().input.text(), "dw", "an ask card takes plain text");
+        assert_eq!(
+            sim.model().input.text(),
+            "dw",
+            "an ask card takes plain text"
+        );
         tap(&mut sim, KeyCode::Escape);
-        assert!(sim.model().active_ask.is_none(), "Esc dismisses the card as before");
+        assert!(
+            sim.model().active_ask.is_none(),
+            "Esc dismisses the card as before"
+        );
     }
 
     // 20
@@ -41586,7 +41722,11 @@ mod tests {
         assert_eq!(sim.model().input.text(), "newer");
         // a replaced draft leaves a valid cursor: the next command works on it
         type_str(&mut sim, "hd");
-        assert_eq!(sim.model().input.text(), "newe", "the cursor after set_text is valid");
+        assert_eq!(
+            sim.model().input.text(),
+            "newe",
+            "the cursor after set_text is valid"
+        );
         // set_text from elsewhere (dequeue, editor) with other text is safe
         sim.model_mut().input.set_text("кириллица 😀 e\u{301}");
         type_str(&mut sim, "wbdhhhxdp");
@@ -41608,7 +41748,10 @@ mod tests {
         let mut sim = helix_sim();
         sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(snapshot.clone())));
         let shown = buffer_text(sim.capture_frame(100, 8), 100, 8);
-        assert!(shown.contains("INS") && shown.contains("~/dev/infra"), "{shown}");
+        assert!(
+            shown.contains("INS") && shown.contains("~/dev/infra"),
+            "{shown}"
+        );
         tap(&mut sim, KeyCode::Escape);
         assert!(buffer_text(sim.capture_frame(100, 8), 100, 8).contains("NOR"));
         type_str(&mut sim, "v");
@@ -41642,12 +41785,19 @@ mod tests {
     fn the_cursor_is_a_bar_in_insert_mode_and_a_block_in_normal_and_select() {
         let mut sim = helix_sim();
         type_str(&mut sim, "abc");
-        assert!(sim.model().shape_writes.is_empty(), "insert is the writer's bar already");
+        assert!(
+            sim.model().shape_writes.is_empty(),
+            "insert is the writer's bar already"
+        );
         tap(&mut sim, KeyCode::Escape);
         assert_eq!(sim.model().shape_writes, vec!["\x1b[2 q"]);
         type_str(&mut sim, "hh");
         type_str(&mut sim, "v");
-        assert_eq!(sim.model().shape_writes.len(), 1, "select is a block too: no new write");
+        assert_eq!(
+            sim.model().shape_writes.len(),
+            1,
+            "select is a block too: no new write"
+        );
         tap(&mut sim, KeyCode::Escape);
         type_str(&mut sim, "i");
         assert_eq!(sim.model().shape_writes, vec!["\x1b[2 q", "\x1b[6 q"]);
@@ -41691,7 +41841,13 @@ mod tests {
             // the thinking level keeps the old accent, bold, undimmed
             assert_eq!(spans[1].as_str(), " · HIGH");
             assert_eq!(fg(1), Some(palette.accent));
-            assert!(!spans[0].style.unwrap().attrs.is_some_and(|a| a.contains(ftui::style::StyleFlags::DIM)));
+            assert!(
+                !spans[0]
+                    .style
+                    .unwrap()
+                    .attrs
+                    .is_some_and(|a| a.contains(ftui::style::StyleFlags::DIM))
+            );
             // the separator after it is untouched
             assert_eq!(spans[2].as_str(), " │ ");
             assert_eq!(fg(2), Some(palette.muted));
@@ -41760,7 +41916,9 @@ mod tests {
             let branch = has("main");
             let cwd = has("~/dev/infra");
             let size = has(" 500K");
-            let bar = spans.iter().any(|span| span.contains('█') || span.contains('░'));
+            let bar = spans
+                .iter()
+                .any(|span| span.contains('█') || span.contains('░'));
             assert!(!branch || cwd, "{width}: branch outlived cwd");
             assert!(!cwd || size, "{width}: cwd outlived the size");
             assert!(!size || bar, "{width}: size outlived the bar");
@@ -41879,9 +42037,15 @@ mod tests {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model.with_alt_screen(true));
         sim.init();
-        assert_eq!(frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0), Some(2));
+        assert_eq!(
+            frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0),
+            Some(2)
+        );
         type_str(&mut sim, "hi");
-        assert_eq!(frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0), Some(4));
+        assert_eq!(
+            frame_with_cursor(sim.model(), 30, 12).1.map(|c| c.0),
+            Some(4)
+        );
     }
 
     #[test]
@@ -42029,19 +42193,34 @@ mod tests {
             let (runtime, mut handle, dir, second) = switch_fixture();
             let path = dir.path().join("settings.json");
             std::fs::write(&path, before).expect("settings");
-            let mut settings =
-                settings::SettingsController::new(crate::config::Config::default(), path.clone(), &handle);
+            let mut settings = settings::SettingsController::new(
+                crate::config::Config::default(),
+                path.clone(),
+                &handle,
+            );
             let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
             assert!(runtime.block_on(run_user_model_switch(
-                &mut handle, dir.path(), &mut settings, "openai", &second, None, &agent_tx
+                &mut handle,
+                dir.path(),
+                &mut settings,
+                "openai",
+                &second,
+                None,
+                &agent_tx
             )));
             let saved: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(saved[provider_key], "openai", "{before}");
             assert_eq!(saved[model_key], second.as_str(), "{before}");
             assert_eq!(saved["theme"], "dark");
-            assert!(absent.iter().all(|key| saved.get(*key).is_none()), "{saved}");
-            assert_eq!(saved.get("steeringMode").is_some(), before.contains("steering"));
+            assert!(
+                absent.iter().all(|key| saved.get(*key).is_none()),
+                "{saved}"
+            );
+            assert_eq!(
+                saved.get("steeringMode").is_some(),
+                before.contains("steering")
+            );
         }
     }
 
@@ -42049,12 +42228,21 @@ mod tests {
     fn a_failed_model_switch_saves_nothing() {
         let (runtime, mut handle, dir, _second) = switch_fixture();
         let path = dir.path().join("settings.json");
-        let mut settings =
-            settings::SettingsController::new(crate::config::Config::default(), path.clone(), &handle);
+        let mut settings = settings::SettingsController::new(
+            crate::config::Config::default(),
+            path.clone(),
+            &handle,
+        );
         let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
         let before = handle.model();
         assert!(!runtime.block_on(run_user_model_switch(
-            &mut handle, dir.path(), &mut settings, "openai", "no-such-model", None, &agent_tx
+            &mut handle,
+            dir.path(),
+            &mut settings,
+            "openai",
+            "no-such-model",
+            None,
+            &agent_tx
         )));
         assert!(!path.exists(), "nothing is written");
         assert_eq!(handle.model(), before);
@@ -42073,7 +42261,13 @@ mod tests {
         );
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, dir.path(), &mut settings, "openai", &second, None, &agent_tx
+            &mut handle,
+            dir.path(),
+            &mut settings,
+            "openai",
+            &second,
+            None,
+            &agent_tx
         )));
         assert_eq!(handle.model().1, second);
         let warned = agent_rx.try_iter().any(|message| {
@@ -42090,7 +42284,10 @@ mod tests {
     }
 
     /// The saved level for the model the handle runs now, read from `prefs`.
-    fn saved_level(prefs: &std::path::Path, handle: &crate::sdk::AgentSessionHandle) -> Option<String> {
+    fn saved_level(
+        prefs: &std::path::Path,
+        handle: &crate::sdk::AgentSessionHandle,
+    ) -> Option<String> {
         std::fs::read_to_string(thinking_preference_path(prefs, handle))
             .ok()
             .map(|text| text.trim().to_string())
@@ -42108,7 +42305,13 @@ mod tests {
         );
         let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, &prefs, &mut settings, "openai", &second, Some(Low), &agent_tx
+            &mut handle,
+            &prefs,
+            &mut settings,
+            "openai",
+            &second,
+            Some(Low),
+            &agent_tx
         )));
         assert_eq!(handle.thinking_level(), Some(Low));
         assert_eq!(saved_level(&prefs, &handle).as_deref(), Some("low"));
@@ -42126,7 +42329,13 @@ mod tests {
         );
         let (agent_tx, _agent_rx) = mpsc::channel::<PiMsg>();
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, &prefs, &mut settings, "openai", &second, Some(Low), &agent_tx
+            &mut handle,
+            &prefs,
+            &mut settings,
+            "openai",
+            &second,
+            Some(Low),
+            &agent_tx
         )));
         // Another level is set on the handle but never saved; a plain switch
         // to the same model must not overwrite the saved low, and must bring
@@ -42135,9 +42344,19 @@ mod tests {
             .block_on(handle.set_thinking_level(High))
             .expect("raise the live level");
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, &prefs, &mut settings, "openai", &second, None, &agent_tx
+            &mut handle,
+            &prefs,
+            &mut settings,
+            "openai",
+            &second,
+            None,
+            &agent_tx
         )));
-        assert_eq!(saved_level(&prefs, &handle).as_deref(), Some("low"), "not overwritten");
+        assert_eq!(
+            saved_level(&prefs, &handle).as_deref(),
+            Some("low"),
+            "not overwritten"
+        );
         assert_eq!(handle.thinking_level(), Some(Low), "restored");
     }
 
@@ -42154,7 +42373,13 @@ mod tests {
         // An unwritable preference folder must produce a warning, not a
         // write into some default location.
         assert!(runtime.block_on(run_user_model_switch(
-            &mut handle, no_prefs(), &mut settings, "openai", &second, Some(Low), &agent_tx
+            &mut handle,
+            no_prefs(),
+            &mut settings,
+            "openai",
+            &second,
+            Some(Low),
+            &agent_tx
         )));
         assert!(agent_rx.try_iter().any(|message| {
             matches!(&message, PiMsg::System(text) if text.contains("Could not save thinking preference"))
@@ -42222,7 +42447,13 @@ mod tests {
     }
 
     fn first_start_items(rig: &OptionsRig) -> Vec<String> {
-        rig.sim.model().picker.as_ref().expect("picker").items.clone()
+        rig.sim
+            .model()
+            .picker
+            .as_ref()
+            .expect("picker")
+            .items
+            .clone()
     }
 
     #[test]
@@ -42300,17 +42531,29 @@ mod tests {
         tap_key(&mut rig, KeyCode::Down);
         tap_key(&mut rig, KeyCode::Char(' '));
         assert_eq!(first_start_items(&rig)[1], "Suggest next message: Off [On]");
-        assert_eq!(first_start_items(&rig)[0], "Input keys: [Normal] Helix", "only the chosen row");
+        assert_eq!(
+            first_start_items(&rig)[0],
+            "Input keys: [Normal] Helix",
+            "only the chosen row"
+        );
         tap_key(&mut rig, KeyCode::Char(' '));
         assert_eq!(first_start_items(&rig)[1], "Suggest next message: [Off] On");
         tap_key(&mut rig, KeyCode::Char('j'));
         assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 2);
         tap_key(&mut rig, KeyCode::Down);
-        assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 2, "stops at the last row");
+        assert_eq!(
+            rig.sim.model().picker.as_ref().unwrap().selected,
+            2,
+            "stops at the last row"
+        );
         tap_key(&mut rig, KeyCode::Char('k'));
         tap_key(&mut rig, KeyCode::Up);
         tap_key(&mut rig, KeyCode::Up);
-        assert_eq!(rig.sim.model().picker.as_ref().unwrap().selected, 0, "stops at the first row");
+        assert_eq!(
+            rig.sim.model().picker.as_ref().unwrap().selected,
+            0,
+            "stops at the first row"
+        );
         // typing never turns into a filter
         tap_key(&mut rig, KeyCode::Char('z'));
         assert!(rig.sim.model().picker.as_ref().unwrap().query.is_empty());
@@ -42355,7 +42598,12 @@ mod tests {
             rig.sim.inject_event(skip);
             assert!(rig.sim.model().picker.is_none());
             let sent: Vec<_> = rig.commands.try_iter().collect();
-            assert_eq!(sent, [UiCommand::SaveOptions { choices: Vec::new() }]);
+            assert_eq!(
+                sent,
+                [UiCommand::SaveOptions {
+                    choices: Vec::new()
+                }]
+            );
             settle(&mut rig);
             assert!(rig.sim.model().picker.is_none(), "no loop");
             assert!(rig.commands.try_recv().is_err());
@@ -42409,14 +42657,21 @@ mod tests {
         for theme in ["light", "dark"] {
             let mut rig = options_rig(Some(full_offer()));
             let palette = FtuiPalette::from_theme(
-                &crate::theme::Theme::resolve_spec(theme, std::path::Path::new(".")).expect("theme"),
+                &crate::theme::Theme::resolve_spec(theme, std::path::Path::new("."))
+                    .expect("theme"),
             );
             rig.sim.model_mut().palette = palette;
             started(&mut rig);
             tap_key(&mut rig, KeyCode::Down);
             let (frame, _) = frame_with_cursor(rig.sim.model(), 40, 12);
-            let selected = frame.lines().find(|line| line.contains('▸')).expect("selected row");
-            assert!(selected.contains("Suggest next message"), "{theme}: {selected}");
+            let selected = frame
+                .lines()
+                .find(|line| line.contains('▸'))
+                .expect("selected row");
+            assert!(
+                selected.contains("Suggest next message"),
+                "{theme}: {selected}"
+            );
             assert!(frame.contains("[Off]"), "{theme}");
         }
     }
@@ -42505,7 +42760,10 @@ mod tests {
         type_str(&mut rig.sim, "keep me");
         typed_and_saved(&mut rig, true);
         let model = rig.sim.model();
-        assert_eq!(model.helix.as_ref().map(helix::Helix::mode), Some(helix::Mode::Insert));
+        assert_eq!(
+            model.helix.as_ref().map(helix::Helix::mode),
+            Some(helix::Mode::Insert)
+        );
         assert_eq!(model.editor_mode_label(), Some("INS"));
         assert_eq!(model.input.text(), "keep me");
         // modal keys now work
@@ -42527,10 +42785,17 @@ mod tests {
         assert!(model.helix.is_none());
         assert_eq!(model.editor_mode_label(), None);
         assert_eq!(model.cursor_shape, CursorShape::Bar);
-        assert_eq!(model.shape_writes.last().copied(), Some(CursorShape::Bar.escape()));
+        assert_eq!(
+            model.shape_writes.last().copied(),
+            Some(CursorShape::Bar.escape())
+        );
         assert_eq!(model.input.text(), "draft");
         type_str(&mut rig.sim, "wd");
-        assert_eq!(rig.sim.model().input.text(), "draftwd", "letters type again");
+        assert_eq!(
+            rig.sim.model().input.text(),
+            "draftwd",
+            "letters type again"
+        );
         let (frame, _) = frame_with_cursor(rig.sim.model(), 80, 10);
         assert!(!frame.contains("NOR") && !frame.contains("INS"), "{frame}");
     }
@@ -42544,15 +42809,30 @@ mod tests {
             suggest_next: on,
             ..settings_snapshot_fixture()
         };
-        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(false), warning: None });
-        assert!(!rig.control.is_current(epoch), "the running request is cancelled");
+        agent(
+            &mut rig,
+            PiMsg::OptionsSaved {
+                snapshot: snapshot(false),
+                warning: None,
+            },
+        );
+        assert!(
+            !rig.control.is_current(epoch),
+            "the running request is cancelled"
+        );
         assert!(rig.sim.model().suggest.active.is_none());
 
         // a shown text goes away too
         let mut rig = suggest_rig();
         show_suggestion(&mut rig, "run the tests");
         assert_eq!(shown(&rig).as_deref(), Some("run the tests"));
-        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(false), warning: None });
+        agent(
+            &mut rig,
+            PiMsg::OptionsSaved {
+                snapshot: snapshot(false),
+                warning: None,
+            },
+        );
         assert_eq!(shown(&rig), None);
         let (row, _, _) = prompt_row(&rig, 60);
         assert!(!row.contains("run the tests"), "{row}");
@@ -42560,11 +42840,19 @@ mod tests {
         assert!(sent(&rig).is_empty(), "off asks for nothing");
 
         // on: nothing starts by itself, the next answer asks
-        agent(&mut rig, PiMsg::OptionsSaved { snapshot: snapshot(true), warning: None });
+        agent(
+            &mut rig,
+            PiMsg::OptionsSaved {
+                snapshot: snapshot(true),
+                warning: None,
+            },
+        );
         assert!(sent(&rig).is_empty(), "turning on asks for nothing yet");
         finish_answer(&mut rig);
         assert!(
-            sent(&rig).iter().any(|command| matches!(command, UiCommand::Suggest { .. })),
+            sent(&rig)
+                .iter()
+                .any(|command| matches!(command, UiCommand::Suggest { .. })),
             "the next answer asks"
         );
     }
@@ -42593,19 +42881,36 @@ mod tests {
         let mut template = crate::sdk::SessionOptions::default();
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
         let reload = runtime.block_on(apply_claude_switch(
-            true, &global, None, &mut template, &handle, &agent_tx,
+            true,
+            &global,
+            None,
+            &mut template,
+            &handle,
+            &agent_tx,
         ));
         assert!(reload, "an empty conversation reloads at once");
         assert_eq!(template.extension_paths.len(), 1);
         assert!(template.extension_paths[0].starts_with(&global));
         assert!(template.extension_paths[0].is_file());
-        assert!(!global.join("extensions").exists(), "the user's folder is untouched");
-        assert!(agent_rx.try_iter().any(|m| matches!(&m, PiMsg::System(t) if t.contains("Reloading"))));
+        assert!(
+            !global.join("extensions").exists(),
+            "the user's folder is untouched"
+        );
+        assert!(
+            agent_rx
+                .try_iter()
+                .any(|m| matches!(&m, PiMsg::System(t) if t.contains("Reloading")))
+        );
 
         // off removes it from the list and deletes nothing
         let copy = template.extension_paths[0].clone();
         let reload = runtime.block_on(apply_claude_switch(
-            false, &global, None, &mut template, &handle, &agent_tx,
+            false,
+            &global,
+            None,
+            &mut template,
+            &handle,
+            &agent_tx,
         ));
         assert!(!reload);
         assert!(template.extension_paths.is_empty());
@@ -42636,19 +42941,32 @@ mod tests {
         let (runtime, handle, dir, _second) = switch_fixture();
         let global = dir.path().join("global");
         let mine = dir.path().join("claude-code.ts");
-        std::fs::write(&mine, "const p = \"claude-code\"; pi.registerProvider(p, {});").expect("mine");
+        std::fs::write(
+            &mine,
+            "const p = \"claude-code\"; pi.registerProvider(p, {});",
+        )
+        .expect("mine");
         let mut template = crate::sdk::SessionOptions {
             extension_paths: vec![mine.clone()],
             ..Default::default()
         };
         let (agent_tx, agent_rx) = mpsc::channel::<PiMsg>();
         let reload = runtime.block_on(apply_claude_switch(
-            true, &global, None, &mut template, &handle, &agent_tx,
+            true,
+            &global,
+            None,
+            &mut template,
+            &handle,
+            &agent_tx,
         ));
         assert!(!reload);
         assert_eq!(template.extension_paths, vec![mine]);
         assert!(!global.exists());
-        assert!(agent_rx.try_iter().any(|m| matches!(&m, PiMsg::System(t) if t.contains("your own"))));
+        assert!(
+            agent_rx
+                .try_iter()
+                .any(|m| matches!(&m, PiMsg::System(t) if t.contains("your own")))
+        );
     }
 
     // ---- next-message suggestion ----
@@ -42720,7 +43038,13 @@ mod tests {
     fn ask_for_suggestion(rig: &mut SuggestRig) -> u64 {
         finish_answer(rig);
         let commands = sent(rig);
-        let [UiCommand::Suggest { epoch, owner_session_id }] = commands.as_slice() else {
+        let [
+            UiCommand::Suggest {
+                epoch,
+                owner_session_id,
+            },
+        ] = commands.as_slice()
+        else {
             panic!("expected exactly one suggestion request, got {commands:?}");
         };
         assert_eq!(owner_session_id, "s1");
@@ -42758,7 +43082,10 @@ mod tests {
     fn prompt_row(rig: &SuggestRig, width: u16) -> (String, Option<(u16, u16)>, Vec<String>) {
         let (frame, cursor) = frame_with_cursor(rig.sim.model(), width, 12);
         let rows: Vec<String> = frame.lines().map(str::to_owned).collect();
-        let at = rows.iter().position(|row| row.contains('❯')).expect("prompt row");
+        let at = rows
+            .iter()
+            .position(|row| row.contains('❯'))
+            .expect("prompt row");
         (rows[at].clone(), cursor, rows[at + 1..].to_vec())
     }
 
@@ -42787,11 +43114,14 @@ mod tests {
         let epoch = ask_for_suggestion(&mut rig);
         assert!(rig.control.is_current(epoch));
         // Idle ticks and later events start nothing more.
-        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
-            model: "Opus".into(),
-            model_id: SUGGEST_MODEL.into(),
-            ..Default::default()
-        }));
+        agent(
+            &mut rig,
+            PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+                model: "Opus".into(),
+                model_id: SUGGEST_MODEL.into(),
+                ..Default::default()
+            }),
+        );
         assert!(sent(&rig).is_empty());
     }
 
@@ -42833,10 +43163,13 @@ mod tests {
     #[test]
     fn nothing_is_asked_while_another_surface_owns_the_input() {
         let mut rig = suggest_rig();
-        agent(&mut rig, PiMsg::LoginPending {
-            provider: Some("anthropic".into()),
-            accepts_empty_input: false,
-        });
+        agent(
+            &mut rig,
+            PiMsg::LoginPending {
+                provider: Some("anthropic".into()),
+                accepts_empty_input: false,
+            },
+        );
         finish_answer(&mut rig);
         assert!(sent(&rig).is_empty(), "login field");
 
@@ -42848,18 +43181,23 @@ mod tests {
         assert!(sent(&rig).is_empty(), "picker open");
 
         let mut rig = suggest_rig();
-        agent(&mut rig, PiMsg::ExtensionUiRequest(ext_request(
-            "q",
-            "input",
-            serde_json::json!({"title": "Reply"}),
-        )));
+        agent(
+            &mut rig,
+            PiMsg::ExtensionUiRequest(ext_request(
+                "q",
+                "input",
+                serde_json::json!({"title": "Reply"}),
+            )),
+        );
         agent(&mut rig, PiMsg::AgentStart);
         agent(&mut rig, PiMsg::TextDelta("text".into()));
         agent(&mut rig, done(StopReason::Stop, None));
         // the turn end dismisses the prompt; the request still waits for a clean editor
         let commands = sent(&rig);
         assert!(
-            commands.iter().all(|c| !matches!(c, UiCommand::Suggest { .. }))
+            commands
+                .iter()
+                .all(|c| !matches!(c, UiCommand::Suggest { .. }))
                 || rig.sim.model().input.is_empty(),
             "{commands:?}"
         );
@@ -42884,7 +43222,9 @@ mod tests {
         );
         let session = crate::agent::AgentSession::new(
             agent_obj,
-            Arc::new(asupersync::sync::Mutex::new(crate::session::Session::in_memory())),
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
             false,
             crate::compaction::ResolvedCompactionSettings::default(),
         );
@@ -42904,7 +43244,9 @@ mod tests {
         agent(&mut rig, PiMsg::TextDelta("text".into()));
         agent(&mut rig, done(StopReason::Stop, None));
         assert!(
-            sent(&rig).iter().all(|c| !matches!(c, UiCommand::Suggest { .. })),
+            sent(&rig)
+                .iter()
+                .all(|c| !matches!(c, UiCommand::Suggest { .. })),
             "a queued message means the next turn starts by itself"
         );
     }
@@ -42928,10 +43270,17 @@ mod tests {
         show_suggestion(&mut rig, "run the tests");
         let (row, cursor, _) = prompt_row(&rig, 40);
         assert!(row.starts_with("❯ run the tests"), "{row:?}");
-        assert_eq!(cursor.map(|c| c.0), Some(2), "the caret is on the first cell");
+        assert_eq!(
+            cursor.map(|c| c.0),
+            Some(2),
+            "the caret is on the first cell"
+        );
         assert!(prompt_cell_is_dim(&rig, 40, 2));
         assert!(prompt_cell_is_dim(&rig, 40, 8));
-        assert!(!prompt_cell_is_dim(&rig, 40, 0), "the prompt mark is not dim");
+        assert!(
+            !prompt_cell_is_dim(&rig, 40, 0),
+            "the prompt mark is not dim"
+        );
         assert_eq!(rig.sim.model().input.text(), "", "it is not draft text");
     }
 
@@ -42945,14 +43294,22 @@ mod tests {
         assert!(below.iter().all(|r| !r.contains('x')), "{below:?}");
         assert_eq!(cursor.map(|c| c.0), Some(2));
 
-        for text in ["запусти тесты снова", "ok \u{1f600}\u{1f600}\u{1f600}\u{1f600} done", "日本語のテストを実行"] {
+        for text in [
+            "запусти тесты снова",
+            "ok \u{1f600}\u{1f600}\u{1f600}\u{1f600} done",
+            "日本語のテストを実行",
+        ] {
             for width in [10, 11, 13, 14] {
                 let mut rig = suggest_rig();
                 show_suggestion(&mut rig, text);
                 let (row, cursor, below) = prompt_row(&rig, width);
                 assert!(!row.contains('\u{fffd}'), "{text:?} {width} {row:?}");
                 assert!(row.chars().count() <= usize::from(width), "{row:?}");
-                assert!(below.iter().all(|r| !r.contains("done") && !r.contains("снова")));
+                assert!(
+                    below
+                        .iter()
+                        .all(|r| !r.contains("done") && !r.contains("снова"))
+                );
                 assert_eq!(cursor.map(|c| c.0), Some(2), "{text:?} {width}");
             }
         }
@@ -42966,7 +43323,11 @@ mod tests {
         press(&mut rig, KeyCode::Tab, Modifiers::empty());
         let model = rig.sim.model();
         assert_eq!(model.input.text(), "запусти тесты 😀");
-        assert_eq!(model.input.cursor_byte(), model.input.text().len(), "caret at the end");
+        assert_eq!(
+            model.input.cursor_byte(),
+            model.input.text().len(),
+            "caret at the end"
+        );
         assert_eq!(shown(&rig), None, "the dim text is gone");
         assert!(sent(&rig).is_empty(), "accepting sends nothing");
         let (row, _, _) = prompt_row(&rig, 40);
@@ -42987,7 +43348,10 @@ mod tests {
         press(&mut with, KeyCode::Tab, Modifiers::empty());
         let mut plain = suggest_rig_with(false, None);
         press(&mut plain, KeyCode::Tab, Modifiers::empty());
-        assert_eq!(with.sim.model().input.text(), plain.sim.model().input.text());
+        assert_eq!(
+            with.sim.model().input.text(),
+            plain.sim.model().input.text()
+        );
         let (_tx, model) = new_model();
         let mut old = ProgramSimulator::new(model);
         old.init();
@@ -43014,13 +43378,18 @@ mod tests {
         rig.sim.model_mut().keybindings = bindings;
         show_suggestion(&mut rig, "run the tests");
         press(&mut rig, KeyCode::Tab, Modifiers::empty());
-        assert_eq!(shown(&rig).as_deref(), Some("run the tests"), "plain Tab is not bound any more");
+        assert_eq!(
+            shown(&rig).as_deref(),
+            Some("run the tests"),
+            "plain Tab is not bound any more"
+        );
         press(&mut rig, KeyCode::F(6), Modifiers::empty());
         assert_eq!(rig.sim.model().input.text(), "run the tests");
 
         // another action on Tab keeps its meaning
         let mut rig = suggest_rig();
-        rig.sim.model_mut().keybindings = keybindings_from_json(r#"{"tab": [], "cycleThinkingLevel": ["tab"]}"#);
+        rig.sim.model_mut().keybindings =
+            keybindings_from_json(r#"{"tab": [], "cycleThinkingLevel": ["tab"]}"#);
         show_suggestion(&mut rig, "run the tests");
         press(&mut rig, KeyCode::Tab, Modifiers::empty());
         assert_eq!(rig.sim.model().input.text(), "");
@@ -43037,7 +43406,11 @@ mod tests {
             rig.sim.model().helix.as_ref().unwrap().mode(),
             helix::Mode::Normal
         );
-        assert_eq!(shown(&rig).as_deref(), Some("run the tests"), "Esc keeps the suggestion");
+        assert_eq!(
+            shown(&rig).as_deref(),
+            Some("run the tests"),
+            "Esc keeps the suggestion"
+        );
         press(&mut rig, KeyCode::Tab, Modifiers::empty());
         let model = rig.sim.model();
         assert_eq!(model.input.text(), "run the tests");
@@ -43056,33 +43429,47 @@ mod tests {
         let acts: [(&str, Act); 9] = [
             ("typing", |rig| type_str(&mut rig.sim, "a")),
             ("paste", |rig| {
-                rig.sim.inject_event(Event::Paste(ftui::PasteEvent::new("pasted", true)));
+                rig.sim
+                    .inject_event(Event::Paste(ftui::PasteEvent::new("pasted", true)));
             }),
             ("history", |rig| {
                 rig.sim.model_mut().record_history("earlier prompt");
                 press(rig, KeyCode::Up, Modifiers::empty());
             }),
-            ("model cycle", |rig| press(rig, KeyCode::Char('p'), Modifiers::CTRL)),
-            ("shift-tab", |rig| press(rig, KeyCode::Tab, Modifiers::SHIFT)),
+            ("model cycle", |rig| {
+                press(rig, KeyCode::Char('p'), Modifiers::CTRL)
+            }),
+            ("shift-tab", |rig| {
+                press(rig, KeyCode::Tab, Modifiers::SHIFT)
+            }),
             ("new turn", |rig| agent(rig, PiMsg::AgentStart)),
             ("login", |rig| {
-                agent(rig, PiMsg::LoginPending {
-                    provider: Some("anthropic".into()),
-                    accepts_empty_input: false,
-                });
+                agent(
+                    rig,
+                    PiMsg::LoginPending {
+                        provider: Some("anthropic".into()),
+                        accepts_empty_input: false,
+                    },
+                );
             }),
             ("extension prompt", |rig| {
-                agent(rig, PiMsg::ExtensionUiRequest(ext_request(
-                    "q",
-                    "input",
-                    serde_json::json!({"title": "Reply"}),
-                )));
+                agent(
+                    rig,
+                    PiMsg::ExtensionUiRequest(ext_request(
+                        "q",
+                        "input",
+                        serde_json::json!({"title": "Reply"}),
+                    )),
+                );
             }),
             ("ask card", |rig| {
-                agent(rig, PiMsg::AskUiRequest(ask_request(
-                    "card",
-                    vec![question("Continue?", &["yes", "no"], false)],
-                )));
+                agent(
+                    rig,
+                    PiMsg::AskUiRequest(ask_request(
+                        "card",
+                        vec![question("Continue?", &["yes", "no"], false)],
+                    )),
+                );
             }),
         ];
         for (name, act) in acts {
@@ -43090,22 +43477,27 @@ mod tests {
             let epoch = show_suggestion(&mut rig, "run the tests");
             act(&mut rig);
             assert_eq!(shown(&rig), None, "{name}");
-            assert!(!rig.control.is_current(epoch), "{name}: the request is cancelled");
-            assert_eq!(prompt_row(&rig, 40).0.contains("run the tests"), false, "{name}");
+            assert!(
+                !rig.control.is_current(epoch),
+                "{name}: the request is cancelled"
+            );
+            assert_eq!(
+                prompt_row(&rig, 40).0.contains("run the tests"),
+                false,
+                "{name}"
+            );
         }
     }
 
     // 6
     #[test]
     fn a_new_or_other_session_removes_the_suggestion() {
-        for message in [
-            PiMsg::ConversationReset {
-                session_id: "s2".into(),
-                messages: Vec::new(),
-                usage: crate::model::Usage::default(),
-                status: None,
-            },
-        ] {
+        for message in [PiMsg::ConversationReset {
+            session_id: "s2".into(),
+            messages: Vec::new(),
+            usage: crate::model::Usage::default(),
+            status: None,
+        }] {
             let mut rig = suggest_rig();
             let epoch = show_suggestion(&mut rig, "run the tests");
             agent(&mut rig, message);
@@ -43115,12 +43507,15 @@ mod tests {
         // a reply for a session that is no longer displayed is dropped
         let mut rig = suggest_rig();
         let epoch = ask_for_suggestion(&mut rig);
-        agent(&mut rig, PiMsg::PromptSuggestion {
-            epoch,
-            owner_session_id: "other".into(),
-            model: SUGGEST_MODEL.into(),
-            text: Some("run the tests".into()),
-        });
+        agent(
+            &mut rig,
+            PiMsg::PromptSuggestion {
+                epoch,
+                owner_session_id: "other".into(),
+                model: SUGGEST_MODEL.into(),
+                text: Some("run the tests".into()),
+            },
+        );
         assert_eq!(shown(&rig), None);
     }
 
@@ -43135,7 +43530,10 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
         type_str(&mut rig.sim, "x");
-        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "the driver request is stopped");
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "the driver request is stopped"
+        );
         // the late reply is dropped
         reply(&mut rig, epoch, SUGGEST_MODEL, Some("run the tests"));
         assert_eq!(shown(&rig), None);
@@ -43153,7 +43551,9 @@ mod tests {
         let epoch = ask_for_suggestion(&mut rig);
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
-        rig.control.register(epoch, move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        rig.control.register(epoch, move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
         rig.sim.model_mut().input.set_text("do the next thing");
         press(&mut rig, KeyCode::Enter, Modifiers::empty());
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
@@ -43194,32 +43594,53 @@ mod tests {
         let old = ask_for_suggestion(&mut rig);
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
-        rig.control.register(old, move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        rig.control.register(old, move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
         // the driver reports the new model after a switch
-        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
-            model: "Haiku".into(),
-            model_id: "anthropic/claude-haiku-5".into(),
-            ..Default::default()
-        }));
-        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst), "the old request is stopped");
+        agent(
+            &mut rig,
+            PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+                model: "Haiku".into(),
+                model_id: "anthropic/claude-haiku-5".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "the old request is stopped"
+        );
         reply(&mut rig, old, SUGGEST_MODEL, Some("from the old model"));
         assert_eq!(shown(&rig), None);
         // a reply that names another model than the displayed one is dropped too
         let mut rig = suggest_rig();
         let epoch = ask_for_suggestion(&mut rig);
-        reply(&mut rig, epoch, "anthropic/claude-haiku-5", Some("from elsewhere"));
+        reply(
+            &mut rig,
+            epoch,
+            "anthropic/claude-haiku-5",
+            Some("from elsewhere"),
+        );
         assert_eq!(shown(&rig), None);
         // the next answer asks again, now for the new model
         let mut rig = suggest_rig();
         let first = ask_for_suggestion(&mut rig);
-        agent(&mut rig, PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
-            model: "Haiku".into(),
-            model_id: "anthropic/claude-haiku-5".into(),
-            ..Default::default()
-        }));
+        agent(
+            &mut rig,
+            PiMsg::StatusSnapshot(crate::interactive::FtuiStatusSnapshot {
+                model: "Haiku".into(),
+                model_id: "anthropic/claude-haiku-5".into(),
+                ..Default::default()
+            }),
+        );
         let second = ask_for_suggestion(&mut rig);
         assert!(second > first);
-        reply(&mut rig, second, "anthropic/claude-haiku-5", Some("from the new model"));
+        reply(
+            &mut rig,
+            second,
+            "anthropic/claude-haiku-5",
+            Some("from the new model"),
+        );
         assert_eq!(shown(&rig).as_deref(), Some("from the new model"));
     }
 
@@ -43228,11 +43649,14 @@ mod tests {
     fn a_provider_recovery_to_another_model_drops_the_suggestion() {
         let mut rig = suggest_rig();
         let epoch = show_suggestion(&mut rig, "run the tests");
-        agent(&mut rig, PiMsg::ProviderRecovery {
-            message: "falling back".into(),
-            model: Some(("anthropic".into(), "claude-haiku-5".into())),
-            discard_incomplete: false,
-        });
+        agent(
+            &mut rig,
+            PiMsg::ProviderRecovery {
+                message: "falling back".into(),
+                model: Some(("anthropic".into(), "claude-haiku-5".into())),
+                discard_incomplete: false,
+            },
+        );
         assert_eq!(shown(&rig), None);
         assert!(!rig.control.is_current(epoch));
     }
@@ -43259,7 +43683,10 @@ mod tests {
         show_suggestion(&mut rig, "run the tests");
         let model = rig.sim.model();
         assert_eq!(model.displayed_editor().text(), "");
-        assert!(model.suggest_hides_web_input(), "the web mirror of the input row is hidden");
+        assert!(
+            model.suggest_hides_web_input(),
+            "the web mirror of the input row is hidden"
+        );
     }
 
     // 10, driver: the provider is the current one, with a small bounded request
@@ -43327,8 +43754,14 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(async {
-            let first = Arc::new(Probe { name: "first", ..Default::default() });
-            let second = Arc::new(Probe { name: "second", ..Default::default() });
+            let first = Arc::new(Probe {
+                name: "first",
+                ..Default::default()
+            });
+            let second = Arc::new(Probe {
+                name: "second",
+                ..Default::default()
+            });
             let agent_obj = crate::agent::Agent::new(
                 first.clone(),
                 crate::tools::ToolRegistry::from_tools(Vec::new()),
@@ -43380,12 +43813,33 @@ mod tests {
                 .expect("a reply arrives")
             }
 
-            run_suggest_command(&handle, control.epoch(), owner.clone(), &control, &tx, &runtime_handle).await;
-            let PiMsg::PromptSuggestion { epoch, owner_session_id, model, text } = wait(&rx).await else {
+            run_suggest_command(
+                &handle,
+                control.epoch(),
+                owner.clone(),
+                &control,
+                &tx,
+                &runtime_handle,
+            )
+            .await;
+            let PiMsg::PromptSuggestion {
+                epoch,
+                owner_session_id,
+                model,
+                text,
+            } = wait(&rx).await
+            else {
                 panic!("expected a suggestion reply");
             };
-            assert_eq!((epoch, owner_session_id.as_str(), model.as_str()), (0, owner.as_str(), "first/m"));
-            assert_eq!(text.as_deref(), Some("run the tests"), "cleaned: first line, no quotes");
+            assert_eq!(
+                (epoch, owner_session_id.as_str(), model.as_str()),
+                (0, owner.as_str(), "first/m")
+            );
+            assert_eq!(
+                text.as_deref(),
+                Some("run the tests"),
+                "cleaned: first line, no quotes"
+            );
             assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
             {
@@ -43394,25 +43848,51 @@ mod tests {
                 assert_eq!(system.as_deref(), Some(suggest::SUGGEST_SYSTEM_PROMPT));
                 assert_eq!(options.api_key.as_deref(), Some("session-key"));
                 assert_eq!(options.max_tokens, Some(suggest::SUGGEST_MAX_TOKENS));
-                assert_eq!(options.thinking_level, Some(crate::model::ThinkingLevel::Off));
-                assert_eq!(options.session_id, None, "the main session's stream is not reused");
+                assert_eq!(
+                    options.thinking_level,
+                    Some(crate::model::ThinkingLevel::Off)
+                );
+                assert_eq!(
+                    options.session_id, None,
+                    "the main session's stream is not reused"
+                );
                 assert_eq!(options.prompt_cache_key, None);
             }
 
             // after a model switch the next request goes to the new provider
             handle.session_mut().agent.set_provider(second.clone());
-            run_suggest_command(&handle, control.epoch(), owner.clone(), &control, &tx, &runtime_handle).await;
+            run_suggest_command(
+                &handle,
+                control.epoch(),
+                owner.clone(),
+                &control,
+                &tx,
+                &runtime_handle,
+            )
+            .await;
             let PiMsg::PromptSuggestion { model, .. } = wait(&rx).await else {
                 panic!("expected a suggestion reply");
             };
             assert_eq!(model, "second/m");
-            assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "never the old one");
+            assert_eq!(
+                first.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "never the old one"
+            );
             assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
             // a cancelled epoch and another session start no request
             control.cancel();
             run_suggest_command(&handle, 0, owner.clone(), &control, &tx, &runtime_handle).await;
-            run_suggest_command(&handle, control.epoch(), "other-session".into(), &control, &tx, &runtime_handle).await;
+            run_suggest_command(
+                &handle,
+                control.epoch(),
+                "other-session".into(),
+                &control,
+                &tx,
+                &runtime_handle,
+            )
+            .await;
             assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(rx.try_recv().is_err(), "a stale ask is silent");
         });
@@ -43442,12 +43922,19 @@ mod tests {
         type_str(&mut sim, "f");
         assert_eq!(sim.model().input.text(), "");
         assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
-        assert_eq!(sim.model().input.cursor_byte(), twin.model().input.cursor_byte());
+        assert_eq!(
+            sim.model().input.cursor_byte(),
+            twin.model().input.cursor_byte()
+        );
         assert_eq!(
             sim.model().input.selection_anchor_byte(),
             twin.model().input.selection_anchor_byte()
         );
-        assert_eq!(undo_shape(&sim), undo_shape(&twin), "no undo step of its own");
+        assert_eq!(
+            undo_shape(&sim),
+            undo_shape(&twin),
+            "no undo step of its own"
+        );
         // nothing in the register: p pastes nothing
         type_str(&mut sim, "p");
         assert_eq!(sim.model().input.text(), "");
@@ -43460,7 +43947,10 @@ mod tests {
         type_str(&mut sim, "abjf");
         assert_eq!(sim.model().input.text(), "ab");
         assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
-        assert_eq!(sim.model().input.cursor_byte(), twin.model().input.cursor_byte());
+        assert_eq!(
+            sim.model().input.cursor_byte(),
+            twin.model().input.cursor_byte()
+        );
         assert_eq!(undo_shape(&sim), undo_shape(&twin));
         // in the middle of the draft, and after a wide char
         let mut sim = helix_sim();
@@ -43551,7 +44041,11 @@ mod tests {
             accepts_empty_input: false,
         }));
         type_str(&mut sim, "jf");
-        assert_eq!(sim.model().displayed_editor().text(), "jf", "a key is typed as is");
+        assert_eq!(
+            sim.model().displayed_editor().text(),
+            "jf",
+            "a key is typed as is"
+        );
 
         let mut sim = helix_sim();
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
@@ -43569,7 +44063,10 @@ mod tests {
         let (mut sim, control) = working_helix_sim();
         type_str(&mut sim, "jf");
         assert_eq!(hx_mode_of(&sim), helix::Mode::Normal);
-        assert!(control.snapshot().accepting_input, "the turn is not aborted");
+        assert!(
+            control.snapshot().accepting_input,
+            "the turn is not aborted"
+        );
         // the next Esc is the one that aborts, as before
         tap(&mut sim, KeyCode::Escape);
         assert!(!control.snapshot().accepting_input);

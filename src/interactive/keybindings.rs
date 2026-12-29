@@ -1258,7 +1258,8 @@ fn paste_image_via_arboard(dir: &Path) -> Result<PathBuf, ClipboardImageError> {
         return Err(malformed());
     }
 
-    std::fs::create_dir_all(dir).map_err(|error| failed("cannot create the paste folder", &error))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| failed("cannot create the paste folder", &error))?;
     let mut temp_file = tempfile::Builder::new()
         .prefix("pi-paste-")
         .suffix(".png")
@@ -1319,7 +1320,10 @@ fn merge_wl_paste_result(
 /// First line of the helper's error output, printable and short.
 fn first_error_line(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
     let clean: String = line.chars().filter(|c| !c.is_control()).collect();
     clean.trim().chars().take(200).collect()
 }
@@ -1337,12 +1341,10 @@ fn capture_clipboard_png_checked(
     let io_failed = |what: &'static str| {
         move |error: std::io::Error| ClipboardImageError::Failed(format!("{what}: {error}"))
     };
-    let name = Path::new(command.get_program())
-        .file_name()
-        .map_or_else(
-            || String::from("clipboard helper"),
-            |name| name.to_string_lossy().into_owned(),
-        );
+    let name = Path::new(command.get_program()).file_name().map_or_else(
+        || String::from("clipboard helper"),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let mut png = tempfile::Builder::new()
         .prefix("pi-paste-")
         .suffix(".png")
@@ -1352,8 +1354,15 @@ fn capture_clipboard_png_checked(
     let mut stderr = tempfile::tempfile_in(dir).map_err(io_failed("cannot create a log file"))?;
     command
         .stdin(Stdio::null())
-        .stdout(png.reopen().map_err(io_failed("cannot open the image file"))?)
-        .stderr(stderr.try_clone().map_err(io_failed("cannot open the log file"))?);
+        .stdout(
+            png.reopen()
+                .map_err(io_failed("cannot open the image file"))?,
+        )
+        .stderr(
+            stderr
+                .try_clone()
+                .map_err(io_failed("cannot open the log file"))?,
+        );
     crate::tools::isolate_command_process_group(command);
     let child = crate::tools::spawn_command_with_job_discipline(command).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -1956,7 +1965,8 @@ mod tests {
         };
 
         // First line only, without control characters.
-        let text = reason("printf 'Failed to connect \\033[31mto Wayland\\nsecond line\\n' >&2; exit 1");
+        let text =
+            reason("printf 'Failed to connect \\033[31mto Wayland\\nsecond line\\n' >&2; exit 1");
         assert_eq!(text, "Failed to connect [31mto Wayland");
         assert!(reason("exit 3").starts_with("wl-paste failed"));
 
@@ -1970,7 +1980,9 @@ mod tests {
         // When both readers fail, one line names both reasons.
         let both = super::merge_wl_paste_result(
             ClipboardImageError::Failed(String::from("no display")),
-            Err(ClipboardImageError::Failed(String::from("wl-paste is not installed"))),
+            Err(ClipboardImageError::Failed(String::from(
+                "wl-paste is not installed",
+            ))),
         );
         assert_eq!(
             both,
@@ -1986,7 +1998,9 @@ mod tests {
         // Either side saying "no image" is final, even next to a failure.
         let none = super::merge_wl_paste_result(
             ClipboardImageError::NoImage,
-            Err(ClipboardImageError::Failed(String::from("wl-paste is not installed"))),
+            Err(ClipboardImageError::Failed(String::from(
+                "wl-paste is not installed",
+            ))),
         );
         assert_eq!(none, Err(ClipboardImageError::NoImage));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -2006,7 +2020,9 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         assert_eq!(
             result,
-            Err(ClipboardImageError::Failed(String::from("wl-paste timed out")))
+            Err(ClipboardImageError::Failed(String::from(
+                "wl-paste timed out"
+            )))
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
@@ -2385,7 +2401,10 @@ mod tests {
             let command = format!("/thinking {level}");
             app.input.set_value(&command);
             let _ = app.handle_slash_command(SlashCommand::Thinking, level);
-            assert!(app.model_selection.is_none(), "fixed effort must not start a save");
+            assert!(
+                app.model_selection.is_none(),
+                "fixed effort must not start a save"
+            );
             assert_eq!(app.input.value(), command);
             assert_eq!(
                 app.status_message.as_deref(),
@@ -2401,14 +2420,21 @@ mod tests {
             Some("This model uses fixed reasoning (always on); its effort cannot be changed")
         );
         assert_eq!(
-            app.agent.try_lock().expect("agent").stream_options().thinking_level,
+            app.agent
+                .try_lock()
+                .expect("agent")
+                .stream_options()
+                .thinking_level,
             Some(crate::model::ThinkingLevel::Off)
         );
         {
             let session = app.session.try_lock().expect("session");
             assert_eq!(session.entries.len(), before_entries);
             assert_eq!(session.header.thinking_level.as_deref(), Some("off"));
-            assert!(app.format_session_info(&session).contains("thinking: fixed (always on)"));
+            assert!(
+                app.format_session_info(&session)
+                    .contains("thinking: fixed (always on)")
+            );
             // A busy session must not turn the mandatory-reasoning badge into Off.
             let input = app.render_input();
             assert!(input.contains("[thinking: fixed]"), "{input}");
@@ -2418,14 +2444,19 @@ mod tests {
         app.input.set_value("/new");
         let _ = app.handle_slash_command(SlashCommand::New, "");
         assert!(
-            app.status_message.as_deref().is_some_and(|status| {
-                status.contains("Thinking level: fixed (always on)")
-            }),
+            app.status_message
+                .as_deref()
+                .is_some_and(|status| { status.contains("Thinking level: fixed (always on)") }),
             "{:?}",
             app.status_message
         );
         assert_eq!(
-            app.session.try_lock().expect("new session").header.thinking_level.as_deref(),
+            app.session
+                .try_lock()
+                .expect("new session")
+                .header
+                .thinking_level
+                .as_deref(),
             Some("off"),
             "the internal no-effort sentinel must not be presented as disabled reasoning"
         );

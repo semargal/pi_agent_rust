@@ -60,7 +60,9 @@ impl<'a> Doc<'a> {
         offs.push(text.len());
         let n = offs.len() - 1;
         let eol = |i: usize| matches!(text.as_bytes()[offs[i]], b'\n' | b'\r');
-        let lines = std::iter::once(0).chain((0..n).filter(|&i| eol(i)).map(|i| i + 1)).collect();
+        let lines = std::iter::once(0)
+            .chain((0..n).filter(|&i| eol(i)).map(|i| i + 1))
+            .collect();
         Self { text, offs, lines }
     }
     fn n(&self) -> usize {
@@ -100,7 +102,11 @@ impl<'a> Doc<'a> {
         let g = self.g(i);
         let c = g.chars().next().unwrap_or(' ');
         let eol = self.eol(i);
-        Cell { cat: category(c, eol), ws: c.is_whitespace(), eol }
+        Cell {
+            cat: category(c, eol),
+            ws: c.is_whitespace(),
+            eol,
+        }
     }
 }
 
@@ -137,13 +143,27 @@ impl R {
         } else {
             self.a
         };
-        if a <= i { R { a, h: d.next(i) } } else { R { a, h: i } }
+        if a <= i {
+            R { a, h: d.next(i) }
+        } else {
+            R { a, h: i }
+        }
     }
     fn min1(self, d: &Doc) -> R {
-        if self.a == self.h { R { a: self.a, h: d.next(self.h) } } else { self }
+        if self.a == self.h {
+            R {
+                a: self.a,
+                h: d.next(self.h),
+            }
+        } else {
+            self
+        }
     }
     fn clamp(self, d: &Doc) -> R {
-        R { a: self.a.min(d.n()), h: self.h.min(d.n()) }
+        R {
+            a: self.a.min(d.n()),
+            h: self.h.min(d.n()),
+        }
     }
 }
 
@@ -174,9 +194,15 @@ fn category(c: char, eol: bool) -> Cat {
     } else if c.is_alphanumeric() || c == '_' {
         Cat::Word
     } else if c.is_ascii_punctuation() {
-        if "$+<=>^`|~".contains(c) { Cat::Other } else { Cat::Punct }
-    } else if matches!(c, '\u{a1}' | '\u{a7}' | '\u{ab}' | '\u{b6}' | '\u{b7}' | '\u{bb}' | '\u{bf}')
-        || ('\u{2010}'..='\u{2027}').contains(&c)
+        if "$+<=>^`|~".contains(c) {
+            Cat::Other
+        } else {
+            Cat::Punct
+        }
+    } else if matches!(
+        c,
+        '\u{a1}' | '\u{a7}' | '\u{ab}' | '\u{b6}' | '\u{b7}' | '\u{bb}' | '\u{bf}'
+    ) || ('\u{2010}'..='\u{2027}').contains(&c)
         || ('\u{3001}'..='\u{3003}').contains(&c)
     {
         Cat::Punct
@@ -195,7 +221,10 @@ enum Target {
 
 fn boundary(a: Cell, b: Cell, long: bool) -> bool {
     if long {
-        !matches!((a.cat, b.cat), (Cat::Word, Cat::Punct) | (Cat::Punct, Cat::Word)) && a.cat != b.cat
+        !matches!(
+            (a.cat, b.cat),
+            (Cat::Word, Cat::Punct) | (Cat::Punct, Cat::Word)
+        ) && a.cat != b.cat
     } else {
         a.cat != b.cat
     }
@@ -269,11 +298,21 @@ fn word_move(d: &Doc, r: R, count: usize, t: Target, long: bool) -> R {
     }
     // block-cursor semantics: the anchor is irrelevant to the result
     let mut r = if prev_dir {
-        if r.a < r.h { R { a: r.h, h: r.h - 1 } } else { R { a: d.next(r.h), h: r.h } }
+        if r.a < r.h {
+            R { a: r.h, h: r.h - 1 }
+        } else {
+            R {
+                a: d.next(r.h),
+                h: r.h,
+            }
+        }
     } else if r.a < r.h {
         R { a: r.h - 1, h: r.h }
     } else {
-        R { a: r.h, h: d.next(r.h) }
+        R {
+            a: r.h,
+            h: d.next(r.h),
+        }
     };
     for _ in 0..count {
         let next = range_to_target(d, t, long, r);
@@ -463,7 +502,10 @@ impl Helix {
     }
 
     pub fn key(&mut self, key: Key, view: View<'_>) -> Out {
-        let handled = Out { handled: true, edit: None };
+        let handled = Out {
+            handled: true,
+            edit: None,
+        };
         match (self.mode, key) {
             (Mode::Insert, Key::Char(_)) => Out::default(),
             (Mode::Insert, Key::Esc) => self.leave_insert(view),
@@ -513,12 +555,19 @@ impl Helix {
     }
 
     fn load(&self, d: &Doc) -> R {
-        R { a: d.idx(self.range.0), h: d.idx(self.range.1) }
+        R {
+            a: d.idx(self.range.0),
+            h: d.idx(self.range.1),
+        }
     }
 
     fn store(&mut self, d: &Doc, r: R) {
         let r = r.clamp(d);
-        let r = if self.mode == Mode::Insert { r } else { r.min1(d) };
+        let r = if self.mode == Mode::Insert {
+            r
+        } else {
+            r.min1(d)
+        };
         self.range = (d.byte(r.a), d.byte(r.h));
     }
 
@@ -555,9 +604,19 @@ impl Helix {
                 let r = match kind {
                     Kind::Before { to } => {
                         let anchor = d.idx((to as isize + delta).max(0) as usize);
-                        if anchor > caret { R { a: anchor, h: caret } } else { R::point(caret) }
+                        if anchor > caret {
+                            R {
+                                a: anchor,
+                                h: caret,
+                            }
+                        } else {
+                            R::point(caret)
+                        }
                     }
-                    Kind::Append { from } => R { a: d.idx(from).min(caret), h: caret },
+                    Kind::Append { from } => R {
+                        a: d.idx(from).min(caret),
+                        h: caret,
+                    },
                     Kind::Point => R::point(caret),
                 };
                 if base.text != view.text {
@@ -570,27 +629,45 @@ impl Helix {
         self.mode = Mode::Normal;
         self.want_col = None;
         self.store(&d, r);
-        Out { handled: true, edit: None }
+        Out {
+            handled: true,
+            edit: None,
+        }
     }
 
     /// Apply `edit` to `text`, remember the old state and place the selection.
     fn apply(&mut self, text: &str, edit: Edit, r: R, undoable: bool) -> Out {
         if undoable {
-            self.push_undo(Snap { text: text.to_string(), range: self.range });
+            self.push_undo(Snap {
+                text: text.to_string(),
+                range: self.range,
+            });
         }
         let mut new = text.to_string();
         new.replace_range(edit.range.clone(), &edit.text);
         self.store(&Doc::new(&new), r);
-        Out { handled: true, edit: Some(edit) }
+        Out {
+            handled: true,
+            edit: Some(edit),
+        }
     }
 
     fn start_insert(&mut self, text: &str, kind: Kind, base_range: (usize, usize)) {
-        self.session = Some(Session { base: Snap { text: text.to_string(), range: base_range }, kind });
+        self.session = Some(Session {
+            base: Snap {
+                text: text.to_string(),
+                range: base_range,
+            },
+            kind,
+        });
         self.mode = Mode::Insert;
     }
 
     fn command(&mut self, c: char, text: &str) -> Out {
-        let handled = Out { handled: true, edit: None };
+        let handled = Out {
+            handled: true,
+            edit: None,
+        };
         let d = Doc::new(text);
         let r = self.load(&d).min1(&d);
         let ext = self.mode == Mode::Select;
@@ -622,7 +699,13 @@ impl Helix {
                         (false, true) => p - 1,
                         (false, false) => p + 1,
                     })
-                    .map_or(r, |p| if ext { r.put(&d, p, true) } else { R::point(cursor).put(&d, p, true) })
+                    .map_or(r, |p| {
+                        if ext {
+                            r.put(&d, p, true)
+                        } else {
+                            R::point(cursor).put(&d, p, true)
+                        }
+                    })
             }
             Pending::Goto => {
                 let line = d.line_of(r.cursor());
@@ -630,12 +713,20 @@ impl Helix {
                 let target = match c {
                     'g' => match count_opt {
                         Some(k) => {
-                            let max = if d.line_start(last) == n && last > 0 { last - 1 } else { last };
+                            let max = if d.line_start(last) == n && last > 0 {
+                                last - 1
+                            } else {
+                                last
+                            };
                             d.line_start((k - 1).min(max))
                         }
                         None => 0,
                     },
-                    'e' => d.line_start(if d.line_start(last) == n && last > 0 { last - 1 } else { last }),
+                    'e' => d.line_start(if d.line_start(last) == n && last > 0 {
+                        last - 1
+                    } else {
+                        last
+                    }),
                     'h' => d.line_start(line),
                     'l' => d.line_end(line).saturating_sub(1).max(d.line_start(line)),
                     // A blank line keeps the cursor where it is, as hx does.
@@ -653,7 +744,11 @@ impl Helix {
                     let pos = r.cursor();
                     let line = d.line_of(pos);
                     let col = self.want_col.unwrap_or(pos - d.line_start(line));
-                    let to = if c == 'j' { (line + count).min(d.lines.len() - 1) } else { line.saturating_sub(count) };
+                    let to = if c == 'j' {
+                        (line + count).min(d.lines.len() - 1)
+                    } else {
+                        line.saturating_sub(count)
+                    };
                     self.want_col = Some(col);
                     r.put(&d, (d.line_start(to) + col).min(d.line_end(to)), ext)
                 }
@@ -667,7 +762,10 @@ impl Helix {
                     if ext { r.put(&d, w.cursor(), true) } else { w }
                 }
                 'f' | 't' | 'F' | 'T' => {
-                    self.pending = Pending::Find { fwd: c.is_ascii_lowercase(), incl: c.eq_ignore_ascii_case(&'f') };
+                    self.pending = Pending::Find {
+                        fwd: c.is_ascii_lowercase(),
+                        incl: c.eq_ignore_ascii_case(&'f'),
+                    };
                     self.count = count_opt;
                     return handled;
                 }
@@ -682,10 +780,20 @@ impl Helix {
                     return handled;
                 }
                 'x' => {
-                    let (sl, el) = (d.line_of(r.from()), d.line_of(if r.to() > r.from() { r.to() - 1 } else { r.to() }));
+                    let (sl, el) = (
+                        d.line_of(r.from()),
+                        d.line_of(if r.to() > r.from() {
+                            r.to() - 1
+                        } else {
+                            r.to()
+                        }),
+                    );
                     let (start, end) = (d.line_start(sl), d.line_start(el + 1));
                     let whole = r.from() == start && r.to() == end;
-                    R { a: start, h: d.line_start(el + count + usize::from(whole)) }
+                    R {
+                        a: start,
+                        h: d.line_start(el + count + usize::from(whole)),
+                    }
                 }
                 // extend_line_up, then extend_to_line_bounds (the user's `X`).
                 // The head moves up like `k`, keeping its column; the
@@ -699,9 +807,17 @@ impl Helix {
                     let to = line.saturating_sub(count);
                     let m = r.put(&d, (d.line_start(to) + col).min(d.line_end(to)), true);
                     let first = d.line_of(m.from());
-                    let last = d.line_of(if m.to() > m.from() { m.to() - 1 } else { m.to() });
+                    let last = d.line_of(if m.to() > m.from() {
+                        m.to() - 1
+                    } else {
+                        m.to()
+                    });
                     let (start, end) = (d.line_start(first), d.line_start(last + 1));
-                    if m.h < m.a { R { a: end, h: start } } else { R { a: start, h: end } }
+                    if m.h < m.a {
+                        R { a: end, h: start }
+                    } else {
+                        R { a: start, h: end }
+                    }
                 }
                 '%' => R { a: 0, h: n },
                 ';' => {
@@ -712,7 +828,9 @@ impl Helix {
                     self.mode = if ext { Mode::Normal } else { Mode::Select };
                     r
                 }
-                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'c' => return self.enter_insert(c, text, &d, r),
+                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'c' => {
+                    return self.enter_insert(c, text, &d, r);
+                }
                 'd' | 'y' => return self.delete_or_yank(c == 'd', text, &d, r),
                 'p' | 'P' => return self.paste(c == 'p', count, text, &d, r),
                 'u' | 'U' => return self.travel(c == 'u', count, text),
@@ -740,14 +858,28 @@ impl Helix {
         let span = Self::byte_span(d, r);
         if span.is_empty() {
             self.leave_select();
-            return Out { handled: true, edit: None };
+            return Out {
+                handled: true,
+                edit: None,
+            };
         }
         self.register = text[span.clone()].to_string();
         self.leave_select();
         if !delete {
-            return Out { handled: true, edit: None };
+            return Out {
+                handled: true,
+                edit: None,
+            };
         }
-        self.apply(text, Edit { range: span, text: String::new() }, R::point(r.from()), true)
+        self.apply(
+            text,
+            Edit {
+                range: span,
+                text: String::new(),
+            },
+            R::point(r.from()),
+            true,
+        )
     }
 
     fn enter_insert(&mut self, c: char, text: &str, d: &Doc, r: R) -> Out {
@@ -759,11 +891,19 @@ impl Helix {
                 self.store_insert(d, r.from());
             }
             'a' => {
-                self.start_insert(text, Kind::Append { from: d.byte(r.from()) }, before);
+                self.start_insert(
+                    text,
+                    Kind::Append {
+                        from: d.byte(r.from()),
+                    },
+                    before,
+                );
                 self.store_insert(d, r.to());
             }
             'I' => {
-                let at = d.first_non_blank(line).unwrap_or_else(|| d.line_start(line));
+                let at = d
+                    .first_non_blank(line)
+                    .unwrap_or_else(|| d.line_start(line));
                 self.start_insert(text, Kind::Point, before);
                 self.store_insert(d, at);
             }
@@ -773,11 +913,27 @@ impl Helix {
             }
             'o' | 'O' => {
                 let below = c == 'o';
-                let l = if below { d.line_of(r.to().saturating_sub(1)) } else { d.line_of(r.from()) };
-                let at = if below { d.line_end(l) } else { d.line_start(l) };
+                let l = if below {
+                    d.line_of(r.to().saturating_sub(1))
+                } else {
+                    d.line_of(r.from())
+                };
+                let at = if below {
+                    d.line_end(l)
+                } else {
+                    d.line_start(l)
+                };
                 self.start_insert(text, Kind::Point, before);
                 let b = d.byte(at);
-                return self.apply(text, Edit { range: b..b, text: "\n".into() }, R::point(at + usize::from(below)), false);
+                return self.apply(
+                    text,
+                    Edit {
+                        range: b..b,
+                        text: "\n".into(),
+                    },
+                    R::point(at + usize::from(below)),
+                    false,
+                );
             }
             _ => {
                 // c: delete, then type; the whole thing is one undo step
@@ -790,10 +946,21 @@ impl Helix {
                     && d.line_start(d.line_of(r.to() - 1) + 1) == r.to();
                 self.start_insert(text, Kind::Point, before);
                 let ins = if whole_lines { "\n" } else { "" };
-                return self.apply(text, Edit { range: span, text: ins.into() }, R::point(r.from()), false);
+                return self.apply(
+                    text,
+                    Edit {
+                        range: span,
+                        text: ins.into(),
+                    },
+                    R::point(r.from()),
+                    false,
+                );
             }
         }
-        Out { handled: true, edit: None }
+        Out {
+            handled: true,
+            edit: None,
+        }
     }
 
     fn store_insert(&mut self, d: &Doc, caret: usize) {
@@ -803,7 +970,10 @@ impl Helix {
     fn paste(&mut self, after: bool, count: usize, text: &str, d: &Doc, r: R) -> Out {
         if self.register.is_empty() {
             self.leave_select();
-            return Out { handled: true, edit: None };
+            return Out {
+                handled: true,
+                edit: None,
+            };
         }
         let value = self.register.repeat(count);
         let linewise = self.register.ends_with('\n');
@@ -816,42 +986,93 @@ impl Helix {
         };
         // a last line without a newline: open a new line first
         let lead = linewise && pos == d.n() && pos > 0 && !d.eol(pos - 1);
-        let ins = if lead { format!("\n{}", value.trim_end_matches('\n')) } else { value };
+        let ins = if lead {
+            format!("\n{}", value.trim_end_matches('\n'))
+        } else {
+            value
+        };
         let glen = ins.graphemes(true).count();
         let start = pos + usize::from(lead);
-        let new = if r.h < r.a { R { a: pos + glen, h: start } } else { R { a: start, h: pos + glen } };
+        let new = if r.h < r.a {
+            R {
+                a: pos + glen,
+                h: start,
+            }
+        } else {
+            R {
+                a: start,
+                h: pos + glen,
+            }
+        };
         self.leave_select();
         let b = d.byte(pos);
-        self.apply(text, Edit { range: b..b, text: ins }, new, true)
+        self.apply(
+            text,
+            Edit {
+                range: b..b,
+                text: ins,
+            },
+            new,
+            true,
+        )
     }
 
     fn replace(&mut self, c: char, text: &str, d: &Doc, r: R) -> Out {
         self.leave_select();
         let span = Self::byte_span(d, r);
         if span.is_empty() {
-            return Out { handled: true, edit: None };
+            return Out {
+                handled: true,
+                edit: None,
+            };
         }
         let cells = r.to() - r.from();
         let ins = c.to_string().repeat(cells);
-        self.apply(text, Edit { range: span, text: ins }, r, true)
+        self.apply(
+            text,
+            Edit {
+                range: span,
+                text: ins,
+            },
+            r,
+            true,
+        )
     }
 
     /// `u` and `U`: step through whole-draft snapshots.
     fn travel(&mut self, back: bool, count: usize, text: &str) -> Out {
-        let mut cur = Snap { text: text.to_string(), range: self.range };
+        let mut cur = Snap {
+            text: text.to_string(),
+            range: self.range,
+        };
         let mut moved = false;
         for _ in 0..count {
-            let Some(next) = (if back { self.undo.pop() } else { self.redo.pop() }) else { break };
+            let Some(next) = (if back {
+                self.undo.pop()
+            } else {
+                self.redo.pop()
+            }) else {
+                break;
+            };
             let stack = if back { &mut self.redo } else { &mut self.undo };
             stack.push(std::mem::replace(&mut cur, next));
             moved = true;
         }
         if !moved {
-            return Out { handled: true, edit: None };
+            return Out {
+                handled: true,
+                edit: None,
+            };
         }
         self.range = cur.range;
-        let edit = (cur.text != text).then(|| Edit { range: 0..text.len(), text: cur.text });
-        Out { handled: true, edit }
+        let edit = (cur.text != text).then(|| Edit {
+            range: 0..text.len(),
+            text: cur.text,
+        });
+        Out {
+            handled: true,
+            edit,
+        }
     }
 }
 
@@ -869,7 +1090,12 @@ mod tests {
 
     impl Sim {
         fn new(text: &str) -> Self {
-            let mut s = Self { h: Helix::new(Mode::Normal), text: text.into(), caret: 0, anchor: None };
+            let mut s = Self {
+                h: Helix::new(Mode::Normal),
+                text: text.into(),
+                caret: 0,
+                anchor: None,
+            };
             s.refresh();
             s
         }
@@ -886,13 +1112,20 @@ mod tests {
                 self.caret += c.len_utf8();
                 return false;
             }
-            let view = View { text: &self.text, caret: self.caret, anchor: self.anchor };
+            let view = View {
+                text: &self.text,
+                caret: self.caret,
+                anchor: self.anchor,
+            };
             let out = self.h.key(k, view);
             if let Some(e) = out.edit {
                 self.text.replace_range(e.range, &e.text);
             }
             self.refresh();
-            assert!(self.text.is_char_boundary(self.caret), "caret inside a char");
+            assert!(
+                self.text.is_char_boundary(self.caret),
+                "caret inside a char"
+            );
             let span = self.h.selection(&self.text);
             assert!(self.text.is_char_boundary(span.start) && self.text.is_char_boundary(span.end));
             out.handled
@@ -900,7 +1133,11 @@ mod tests {
         /// `\x1b` is Esc.
         fn keys(&mut self, s: &str) -> &mut Self {
             for c in s.chars() {
-                self.press(if c == '\u{1b}' { Key::Esc } else { Key::Char(c) });
+                self.press(if c == '\u{1b}' {
+                    Key::Esc
+                } else {
+                    Key::Char(c)
+                });
             }
             self
         }
@@ -922,7 +1159,14 @@ mod tests {
     #[test]
     fn insert_mode_letter_is_text_not_command() {
         let mut h = Helix::new(Mode::Insert);
-        let out = h.key(Key::Char('w'), View { text: "ab", caret: 2, anchor: None });
+        let out = h.key(
+            Key::Char('w'),
+            View {
+                text: "ab",
+                caret: 2,
+                anchor: None,
+            },
+        );
         assert_eq!(out, Out::default());
         assert_eq!(h.mode(), Mode::Insert);
     }
@@ -931,7 +1175,14 @@ mod tests {
     #[test]
     fn esc_goes_insert_to_normal_and_select_to_normal() {
         let mut h = Helix::new(Mode::Insert);
-        let out = h.key(Key::Esc, View { text: "ab", caret: 2, anchor: None });
+        let out = h.key(
+            Key::Esc,
+            View {
+                text: "ab",
+                caret: 2,
+                anchor: None,
+            },
+        );
         assert!(out.handled);
         assert_eq!(h.mode(), Mode::Normal);
         let mut s = Sim::new("abc");
@@ -1074,13 +1325,19 @@ mod tests {
     #[test]
     fn big_x_extends_up_and_to_line_bounds() {
         let gone = |text: &str, keys: &str| {
-            after(text, &format!("{keys}d")).trim_end_matches('\n').to_string()
+            after(text, &format!("{keys}d"))
+                .trim_end_matches('\n')
+                .to_string()
         };
         let t = "ab\ncd\nef";
         assert_eq!(gone(t, "X"), "cd\nef", "first line");
         assert_eq!(gone(t, "jX"), "ef", "middle line");
         assert_eq!(gone(t, "jjX"), "ab", "last line, no newline");
-        assert_eq!(gone("ab\ncd\nef\n", "jjX"), "ab", "last line with a newline");
+        assert_eq!(
+            gone("ab\ncd\nef\n", "jjX"),
+            "ab",
+            "last line with a newline"
+        );
         assert_eq!(gone(t, "jjXX"), "", "repeated");
         assert_eq!(gone(t, "jjlX"), "ab", "from inside a line");
         assert_eq!(gone(t, "jjxX"), "ab", "after x");
@@ -1248,7 +1505,10 @@ mod tests {
         assert_eq!(parse_setting(Some("helix")), Ok(true));
         assert_eq!(parse_setting(Some(" Helix ")), Ok(true));
         let warning = parse_setting(Some("emacs")).unwrap_err();
-        assert!(warning.contains("emacs") && warning.contains("helix"), "{warning}");
+        assert!(
+            warning.contains("emacs") && warning.contains("helix"),
+            "{warning}"
+        );
         assert!(parse_setting(Some("")).is_err());
     }
 
@@ -1256,8 +1516,8 @@ mod tests {
     #[test]
     fn empty_input_and_unknown_keys_do_nothing() {
         for keys in [
-            "w", "b", "e", "W", "B", "E", "x", "d", "c", "y", "p", "P", "rz", "u", "U", "%", ";", "v", "fz",
-            "tz", "Fz", "Tz", "gg", "ge", "gh", "gl", "hjkl", "3w", "5x",
+            "w", "b", "e", "W", "B", "E", "x", "d", "c", "y", "p", "P", "rz", "u", "U", "%", ";",
+            "v", "fz", "tz", "Fz", "Tz", "gg", "ge", "gh", "gl", "hjkl", "3w", "5x",
         ] {
             let mut s = Sim::new("");
             s.keys(keys);
@@ -1265,7 +1525,10 @@ mod tests {
         }
         let mut s = Sim::new("abc");
         for c in "qQzZ!@#$&*()[]{}~`|\\\"'<>?/,.-_+=".chars() {
-            assert!(s.press(Key::Char(c)), "unknown key {c:?} is swallowed in normal mode");
+            assert!(
+                s.press(Key::Char(c)),
+                "unknown key {c:?} is swallowed in normal mode"
+            );
             assert_eq!(s.text, "abc");
         }
         // a mixed text with a wide char, a combining mark and a newline survives a key storm

@@ -201,7 +201,8 @@ impl BtwClient {
         options: StreamOptions,
         secrets: Option<&crate::secrets::SecretsSettings>,
     ) -> Self {
-        let mut client = Self::new(provider, options.api_key.clone()).with_secrets_settings(secrets);
+        let mut client =
+            Self::new(provider, options.api_key.clone()).with_secrets_settings(secrets);
         client.options = options;
         client
     }
@@ -1609,15 +1610,28 @@ mod tests {
             let prepared = client
                 .prepare_with_messages_as(&many_messages(), SUGGEST_SYS, SUGGEST_REQ)
                 .unwrap();
-            assert_eq!(client.ask_prepared(prepared).await.unwrap(), "run the tests");
+            assert_eq!(
+                client.ask_prepared(prepared).await.unwrap(),
+                "run the tests"
+            );
             assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             let seen = probe.seen.lock().unwrap();
             let (system, prompt, options) = &seen[0];
             assert_eq!(system.as_deref(), Some(SUGGEST_SYS));
             assert!(prompt.ends_with(SUGGEST_REQ), "{prompt}");
-            assert!(prompt.len() <= CONTEXT_BUDGET_CHARS + 256, "{} bytes", prompt.len());
-            assert!(prompt.contains("message number 39"), "the newest text is kept");
-            assert!(!prompt.contains("message number 0 "), "the oldest text is dropped");
+            assert!(
+                prompt.len() <= CONTEXT_BUDGET_CHARS + 256,
+                "{} bytes",
+                prompt.len()
+            );
+            assert!(
+                prompt.contains("message number 39"),
+                "the newest text is kept"
+            );
+            assert!(
+                !prompt.contains("message number 0 "),
+                "the oldest text is dropped"
+            );
             assert_eq!(options.api_key.as_deref(), Some("live-key"));
             assert_eq!(options.max_tokens, Some(64));
             assert_eq!(options.thinking_level, Some(ThinkingLevel::Off));
@@ -1710,7 +1724,10 @@ mod tests {
                 .ask_prepared_abortable(prepared, Some(&signal))
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("PI_AUXILIARY_CANCELLED"), "{error}");
+            assert!(
+                error.to_string().contains("PI_AUXILIARY_CANCELLED"),
+                "{error}"
+            );
             assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         });
     }
@@ -1741,10 +1758,15 @@ mod tests {
             )
             .await;
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("PI_AUXILIARY_CANCELLED"), "{error}");
+            assert!(
+                error.to_string().contains("PI_AUXILIARY_CANCELLED"),
+                "{error}"
+            );
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
             assert!(
-                probe.stream_dropped.load(std::sync::atomic::Ordering::SeqCst),
+                probe
+                    .stream_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst),
                 "the provider stream is dropped on abort"
             );
         });

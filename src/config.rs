@@ -3165,7 +3165,10 @@ mod tests {
     fn prompt_suggestions_default_off_reads_both_spellings_and_merges() {
         let camel: Config = serde_json::from_str(r#"{"promptSuggestions":false}"#).expect("camel");
         let snake: Config = serde_json::from_str(r#"{"prompt_suggestions":true}"#).expect("snake");
-        assert!(!Config::default().prompt_suggestions_enabled(), "default is off");
+        assert!(
+            !Config::default().prompt_suggestions_enabled(),
+            "default is off"
+        );
         assert!(!camel.prompt_suggestions_enabled());
         assert!(snake.prompt_suggestions_enabled());
         // the later (project) value wins; an absent one keeps the inherited value
@@ -3182,10 +3185,15 @@ mod tests {
     #[test]
     fn claude_provider_and_options_offered_read_both_spellings_merge_and_default_off() {
         let camel: Config =
-            serde_json::from_str(r#"{"claudeCodeProvider":true,"optionsOffered":1}"#).expect("camel");
+            serde_json::from_str(r#"{"claudeCodeProvider":true,"optionsOffered":1}"#)
+                .expect("camel");
         let snake: Config =
-            serde_json::from_str(r#"{"claude_code_provider":false,"options_offered":2}"#).expect("snake");
-        assert!(!Config::default().claude_code_provider_enabled(), "default is off");
+            serde_json::from_str(r#"{"claude_code_provider":false,"options_offered":2}"#)
+                .expect("snake");
+        assert!(
+            !Config::default().claude_code_provider_enabled(),
+            "default is off"
+        );
         assert_eq!(Config::default().options_offered, None);
         assert!(camel.claude_code_provider_enabled());
         assert_eq!(camel.options_offered, Some(1));
@@ -3209,7 +3217,9 @@ mod tests {
             Some("default")
         );
         assert_eq!(
-            Config::merge(camel, Config::default()).editor_mode.as_deref(),
+            Config::merge(camel, Config::default())
+                .editor_mode
+                .as_deref(),
             Some("helix")
         );
         // an unknown value does not stop the other settings from loading

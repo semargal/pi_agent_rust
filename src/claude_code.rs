@@ -38,7 +38,10 @@ fn bundle_id() -> String {
 
 /// The folder of this build's copy.
 pub fn bundle_dir(global_dir: &Path) -> PathBuf {
-    global_dir.join("bundled").join(PROVIDER_ID).join(bundle_id())
+    global_dir
+        .join("bundled")
+        .join(PROVIDER_ID)
+        .join(bundle_id())
 }
 
 /// Write the bundled files (atomically, private) and return the extension
@@ -72,7 +75,9 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes()) {
         return Ok(());
     }
-    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
@@ -114,7 +119,10 @@ pub fn user_extension_provides(paths: &[PathBuf]) -> bool {
 /// The list without any bundled copy (of this or an older build).
 pub fn without_bundle(paths: Vec<PathBuf>, global_dir: &Path) -> Vec<PathBuf> {
     let root = global_dir.join("bundled").join(PROVIDER_ID);
-    paths.into_iter().filter(|path| !path.starts_with(&root)).collect()
+    paths
+        .into_iter()
+        .filter(|path| !path.starts_with(&root))
+        .collect()
 }
 
 /// The extension paths to load: the user's list, plus the bundled provider
@@ -137,7 +145,9 @@ pub fn with_bundle(
         }
         Err(err) => (
             paths,
-            Some(format!("The Claude Code provider could not be prepared: {err}")),
+            Some(format!(
+                "The Claude Code provider could not be prepared: {err}"
+            )),
         ),
     }
 }
@@ -335,7 +345,10 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         std::fs::write(&other, "pi.registerProvider(\"x\", {})").expect("other");
         assert!(user_extension_provides(&[other.clone(), file]));
         assert!(user_extension_provides(&[folder]));
-        assert!(!user_extension_provides(&[other, temp.path().join("missing.ts")]));
+        assert!(!user_extension_provides(&[
+            other,
+            temp.path().join("missing.ts")
+        ]));
     }
 
     #[test]
@@ -343,12 +356,21 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         let temp = tempfile::tempdir().expect("tempdir");
         let extension = materialize(temp.path()).expect("write copy");
         let dir = extension.parent().expect("folder");
-        assert_eq!(std::fs::read_to_string(&extension).unwrap(), EXTENSION_SOURCE);
-        assert_eq!(std::fs::read_to_string(dir.join(BRIDGE_NAME)).unwrap(), BRIDGE_SOURCE);
+        assert_eq!(
+            std::fs::read_to_string(&extension).unwrap(),
+            EXTENSION_SOURCE
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(BRIDGE_NAME)).unwrap(),
+            BRIDGE_SOURCE
+        );
         assert!(dir.starts_with(temp.path().join("bundled")));
         assert!(EXTENSION_SOURCE.contains("import.meta.url"));
         assert!(!EXTENSION_SOURCE.contains("vendor/rpi-claude"));
-        assert!(registers_provider(EXTENSION_SOURCE), "the copy is the provider");
+        assert!(
+            registers_provider(EXTENSION_SOURCE),
+            "the copy is the provider"
+        );
         assert!(
             !temp.path().join("extensions").exists(),
             "the user's extensions folder is never touched"
@@ -374,7 +396,10 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         let extension = materialize(temp.path()).expect("first");
         std::fs::write(&extension, "tampered").expect("tamper");
         assert_eq!(materialize(temp.path()).expect("second"), extension);
-        assert_eq!(std::fs::read_to_string(&extension).unwrap(), EXTENSION_SOURCE);
+        assert_eq!(
+            std::fs::read_to_string(&extension).unwrap(),
+            EXTENSION_SOURCE
+        );
     }
 
     #[test]
@@ -387,7 +412,10 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         std::fs::write(&plain, "export default function () {}").expect("plain");
 
         let (paths, warning) = with_bundle(vec![plain.clone()], false, &global);
-        assert_eq!((paths, warning, global.exists()), (vec![plain.clone()], None, false));
+        assert_eq!(
+            (paths, warning, global.exists()),
+            (vec![plain.clone()], None, false)
+        );
 
         let (paths, warning) = with_bundle(vec![mine.clone()], true, &global);
         assert_eq!((paths, warning, global.exists()), (vec![mine], None, false));
@@ -475,7 +503,12 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         assert!(warning.expect("warning").contains("could not be prepared"));
     }
 
-    fn fake_machine(root: &Path, claude: bool, node: bool, pi: &[&str]) -> (std::ffi::OsString, PathBuf) {
+    fn fake_machine(
+        root: &Path,
+        claude: bool,
+        node: bool,
+        pi: &[&str],
+    ) -> (std::ffi::OsString, PathBuf) {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("bin");
         let make = |name: &str| {
@@ -484,7 +517,8 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
             }
         };
         if claude {
@@ -532,9 +566,18 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         assert!(found.found() && !found.ready());
         let problem = found.problem().expect("problem");
         assert!(problem.contains("Install Node.js"), "{problem}");
-        assert!(problem.contains("refresh Claude Code discovery"), "{problem}");
-        assert!(problem.contains("pi install git:github.com/earendil-works/pi-claude-code"), "{problem}");
-        assert!(!problem.contains("Install Pi."), "version file is there: {problem}");
+        assert!(
+            problem.contains("refresh Claude Code discovery"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains("pi install git:github.com/earendil-works/pi-claude-code"),
+            "{problem}"
+        );
+        assert!(
+            !problem.contains("Install Pi."),
+            "version file is there: {problem}"
+        );
 
         let (path, _) = fake_machine(temp.path(), true, true, &[]);
         let gone = temp.path().join("no-pi");
@@ -545,7 +588,13 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
 
     #[test]
     fn the_pi_folder_follows_the_override_then_home() {
-        assert_eq!(pi_dir(Some(OsStr::new("/x/pi")), Some(Path::new("/h"))), PathBuf::from("/x/pi"));
-        assert_eq!(pi_dir(None, Some(Path::new("/h"))), PathBuf::from("/h/.pi/agent"));
+        assert_eq!(
+            pi_dir(Some(OsStr::new("/x/pi")), Some(Path::new("/h"))),
+            PathBuf::from("/x/pi")
+        );
+        assert_eq!(
+            pi_dir(None, Some(Path::new("/h"))),
+            PathBuf::from("/h/.pi/agent")
+        );
     }
 }

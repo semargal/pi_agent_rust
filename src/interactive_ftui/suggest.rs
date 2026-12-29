@@ -5,8 +5,8 @@
 //! the UI thread and the driver share. The adapters live in
 //! `interactive_ftui.rs`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Longest suggestion kept, in characters. A longer reply is no suggestion.
 pub const MAX_SUGGESTION_CHARS: usize = 120;
@@ -258,7 +258,10 @@ mod tests {
 
     #[test]
     fn takes_the_first_non_empty_line() {
-        assert_eq!(clean_suggestion("\n  \nrun the tests\nthen push"), Some("run the tests".into()));
+        assert_eq!(
+            clean_suggestion("\n  \nrun the tests\nthen push"),
+            Some("run the tests".into())
+        );
         assert_eq!(clean_suggestion("a\r\nb"), Some("a".into()));
     }
 
@@ -283,7 +286,10 @@ mod tests {
 
     #[test]
     fn keeps_inner_quotes_and_lone_marks() {
-        assert_eq!(clean_suggestion("say \"hi\" now"), Some("say \"hi\" now".into()));
+        assert_eq!(
+            clean_suggestion("say \"hi\" now"),
+            Some("say \"hi\" now".into())
+        );
         assert_eq!(clean_suggestion("don't stop"), Some("don't stop".into()));
         assert_eq!(clean_suggestion("-1 is wrong"), Some("-1 is wrong".into()));
         assert_eq!(clean_suggestion("3.14 is pi"), Some("3.14 is pi".into()));
@@ -292,20 +298,38 @@ mod tests {
     #[test]
     fn drops_control_characters_and_escape_sequences() {
         assert_eq!(clean_suggestion("a\u{7}b\u{0}c"), Some("abc".into()));
-        assert_eq!(clean_suggestion("\u{1b}[31mred\u{1b}[0m text"), Some("red text".into()));
-        assert_eq!(clean_suggestion("\u{1b}]0;title\u{7}hello"), Some("hello".into()));
-        assert_eq!(clean_suggestion("\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\"), Some("link".into()));
+        assert_eq!(
+            clean_suggestion("\u{1b}[31mred\u{1b}[0m text"),
+            Some("red text".into())
+        );
+        assert_eq!(
+            clean_suggestion("\u{1b}]0;title\u{7}hello"),
+            Some("hello".into())
+        );
+        assert_eq!(
+            clean_suggestion("\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\"),
+            Some("link".into())
+        );
         assert_eq!(clean_suggestion("a\tb"), Some("a b".into()));
         assert_eq!(clean_suggestion("a\u{85}b\u{202e}c"), Some("abc".into()));
-        assert_eq!(clean_suggestion("\u{1b}[2J\u{7}"), None, "only controls is empty");
+        assert_eq!(
+            clean_suggestion("\u{1b}[2J\u{7}"),
+            None,
+            "only controls is empty"
+        );
     }
 
     #[test]
     fn none_and_empty_replies_are_no_suggestion() {
-        for raw in ["", "   ", "\n\n", "NONE", "none", " None. ", "\"NONE\"", "- NONE"] {
+        for raw in [
+            "", "   ", "\n\n", "NONE", "none", " None. ", "\"NONE\"", "- NONE",
+        ] {
             assert_eq!(clean_suggestion(raw), None, "{raw:?}");
         }
-        assert_eq!(clean_suggestion("none of these tests pass"), Some("none of these tests pass".into()));
+        assert_eq!(
+            clean_suggestion("none of these tests pass"),
+            Some("none of these tests pass".into())
+        );
     }
 
     #[test]
@@ -315,7 +339,10 @@ mod tests {
         assert_eq!(clean_suggestion(&format!("{ok}я")), None);
         let emoji = "\u{1f600}".repeat(MAX_SUGGESTION_CHARS);
         assert_eq!(clean_suggestion(&emoji), Some(emoji));
-        assert_eq!(clean_suggestion(&"x".repeat(MAX_SUGGESTION_CHARS + 1)), None);
+        assert_eq!(
+            clean_suggestion(&"x".repeat(MAX_SUGGESTION_CHARS + 1)),
+            None
+        );
     }
 
     #[test]

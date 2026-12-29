@@ -2978,12 +2978,11 @@ async fn run(
         // builds its model list: without it the setting was silently
         // ignored on this frontend and every catalog provider still
         // appeared in the picker.
-        let model_catalog = pi::app::model_choices_for_workspace(
-            model_registry.get_available(), &config, &cwd,
-        )
-        .into_iter()
-        .map(pi::interactive::ModelPickerInfo::from)
-        .collect::<Vec<_>>();
+        let model_catalog =
+            pi::app::model_choices_for_workspace(model_registry.get_available(), &config, &cwd)
+                .into_iter()
+                .map(pi::interactive::ModelPickerInfo::from)
+                .collect::<Vec<_>>();
         let ftui_models = model_catalog.iter().map(|row| row.id.clone()).collect();
         // /resume picker entries: this cwd's saved sessions, newest first
         // (same index the session picker uses). Failures degrade to an
@@ -3000,8 +2999,7 @@ async fn run(
             &pi::interactive_ftui::options::Known {
                 input_keys_set: config.editor_mode.is_some(),
                 suggestions_set: config.prompt_suggestions.is_some(),
-                claude_set: config.claude_code_provider.is_some()
-                    || user_provides_claude,
+                claude_set: config.claude_code_provider.is_some() || user_provides_claude,
                 claude_found: pi::claude_code::detect_from_env().found(),
             },
             config.options_offered,

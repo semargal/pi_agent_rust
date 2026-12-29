@@ -96,11 +96,11 @@ pub(crate) mod workspace_reports;
 
 use self::agent::build_user_message;
 pub(crate) use self::agent::extension_commands_for_catalog;
+pub(crate) use self::commands::UI_ONLY_COMMANDS;
 /// Shared with the ftui stack so `/copy` behaves and reports identically on
 /// both; see the function's own note.
 pub(crate) use self::commands::copy_text_to_clipboard;
 pub(crate) use self::commands::resolve_model_selector;
-pub(crate) use self::commands::UI_ONLY_COMMANDS;
 pub use self::commands::{
     SlashCommand, model_entry_matches, parse_scoped_model_patterns, resolve_scoped_model_entries,
     strip_thinking_level_suffix,
@@ -2364,7 +2364,10 @@ impl From<crate::models::ModelEntry> for ModelPickerInfo {
         Self {
             id: format!("{}/{}", entry.model.provider, entry.model.id),
             name: entry.model.name,
-            images: entry.model.input.contains(&crate::provider::InputType::Image),
+            images: entry
+                .model
+                .input
+                .contains(&crate::provider::InputType::Image),
             levels,
         }
     }

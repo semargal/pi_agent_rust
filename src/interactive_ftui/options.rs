@@ -180,7 +180,10 @@ pub fn claude_follow_up(on: bool, problem: Option<&str>, can_reload: bool) -> Cl
                 "Claude Code provider is on, but it cannot start yet. {problem} Then run /reload or restart."
             ),
         ),
-        (true, None, true) => (true, String::from("Claude Code provider is on. Reloading ...")),
+        (true, None, true) => (
+            true,
+            String::from("Claude Code provider is on. Reloading ..."),
+        ),
         (true, None, false) => (
             false,
             String::from("Claude Code provider is on. Restart to use it."),
@@ -209,7 +212,11 @@ mod tests {
         let offer = plan(&nothing_set(), None).expect("offer");
         assert_eq!(
             keys(&offer),
-            [OptionKey::InputKeys, OptionKey::SuggestNext, OptionKey::ClaudeSubscription]
+            [
+                OptionKey::InputKeys,
+                OptionKey::SuggestNext,
+                OptionKey::ClaudeSubscription
+            ]
         );
         assert!(offer.rows().iter().all(|row| !row.on), "defaults are off");
         assert_eq!(
@@ -226,19 +233,28 @@ mod tests {
     fn the_claude_row_is_hidden_without_claude_and_when_already_set_up() {
         let offer = plan(&Known::default(), None).expect("offer");
         assert_eq!(keys(&offer), [OptionKey::InputKeys, OptionKey::SuggestNext]);
-        let set_up = Known { claude_set: true, ..nothing_set() };
+        let set_up = Known {
+            claude_set: true,
+            ..nothing_set()
+        };
         let offer = plan(&set_up, None).expect("offer");
         assert_eq!(keys(&offer), [OptionKey::InputKeys, OptionKey::SuggestNext]);
     }
 
     #[test]
     fn a_row_whose_setting_has_a_value_is_not_shown() {
-        let known = Known { input_keys_set: true, ..nothing_set() };
+        let known = Known {
+            input_keys_set: true,
+            ..nothing_set()
+        };
         assert_eq!(
             keys(&plan(&known, None).unwrap()),
             [OptionKey::SuggestNext, OptionKey::ClaudeSubscription]
         );
-        let known = Known { suggestions_set: true, ..nothing_set() };
+        let known = Known {
+            suggestions_set: true,
+            ..nothing_set()
+        };
         assert_eq!(
             keys(&plan(&known, None).unwrap()),
             [OptionKey::InputKeys, OptionKey::ClaudeSubscription]
@@ -254,10 +270,21 @@ mod tests {
             claude_found: true,
         };
         assert_eq!(plan(&all, None), None);
-        let no_claude = Known { claude_found: false, ..all };
+        let no_claude = Known {
+            claude_found: false,
+            ..all
+        };
         assert_eq!(plan(&no_claude, None), None);
-        let only_claude_left = Known { claude_set: false, claude_found: false, ..all };
-        assert_eq!(plan(&only_claude_left, None), None, "hidden row leaves nothing to ask");
+        let only_claude_left = Known {
+            claude_set: false,
+            claude_found: false,
+            ..all
+        };
+        assert_eq!(
+            plan(&only_claude_left, None),
+            None,
+            "hidden row leaves nothing to ask"
+        );
     }
 
     #[test]
@@ -269,13 +296,25 @@ mod tests {
 
     #[test]
     fn an_ephemeral_run_or_a_command_line_prompt_gets_no_screen() {
-        let plain = Run { ephemeral: false, has_initial_prompt: false };
+        let plain = Run {
+            ephemeral: false,
+            has_initial_prompt: false,
+        };
         assert!(plan_for_run(&nothing_set(), None, &plain).is_some());
-        let ephemeral = Run { ephemeral: true, ..plain };
+        let ephemeral = Run {
+            ephemeral: true,
+            ..plain
+        };
         assert_eq!(plan_for_run(&nothing_set(), None, &ephemeral), None);
-        let prompted = Run { has_initial_prompt: true, ..plain };
+        let prompted = Run {
+            has_initial_prompt: true,
+            ..plain
+        };
         assert_eq!(plan_for_run(&nothing_set(), None, &prompted), None);
-        assert_eq!(plan_for_run(&nothing_set(), Some(OFFER_VERSION), &plain), None);
+        assert_eq!(
+            plan_for_run(&nothing_set(), Some(OFFER_VERSION), &plain),
+            None
+        );
     }
 
     #[test]
@@ -306,7 +345,11 @@ mod tests {
         let mut offer = plan(&nothing_set(), None).unwrap();
         for index in 0..3 {
             for _ in 0..2 {
-                assert!(2 + offer.line(index).chars().count() <= 40, "{}", offer.line(index));
+                assert!(
+                    2 + offer.line(index).chars().count() <= 40,
+                    "{}",
+                    offer.line(index)
+                );
                 offer.toggle(index);
             }
         }
