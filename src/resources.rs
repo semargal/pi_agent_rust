@@ -139,7 +139,7 @@ const MAX_SKILL_NAME_LEN: usize = 64;
 const MAX_SKILL_DESC_LEN: usize = 1024;
 const MAX_SKILL_DISCOVERY_ENTRIES: usize = 16_384;
 
-const ALLOWED_SKILL_FRONTMATTER: [&str; 9] = [
+const ALLOWED_SKILL_FRONTMATTER: [&str; 10] = [
     "name",
     "description",
     "license",
@@ -148,6 +148,7 @@ const ALLOWED_SKILL_FRONTMATTER: [&str; 9] = [
     "allowed-tools",
     "disable-model-invocation",
     "user-invocable",
+    "argument-hint",
     // Agent-authored managed skills (bd-cv653.4.2): the marker protects
     // user-authored skills from manage_skill mutations.
     "managed",
@@ -2266,6 +2267,10 @@ fn parse_frontmatter_lines(lines: &[&str]) -> (HashMap<String, String>, HashMap<
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        // A YAML list item is no field, even if it holds a colon.
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            continue;
+        }
         let Some((key, value)) = trimmed.split_once(':') else {
             continue;
         };
@@ -4103,6 +4108,46 @@ mod tests {
         let errors = validate_frontmatter_fields(keys.iter());
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0], "unknown frontmatter field \"unknown-field\"");
+    }
+
+    /// Claude Code skills list `allowed-tools` as a YAML list. A list item
+    /// is not a field, at any indent.
+    #[test]
+    fn list_items_in_a_skill_header_are_not_fields() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for (extra, warnings) in [("", 0), ("invalid-field: nope\n", 1)] {
+            let skill_dir = root.path().join("review-general");
+            fs::create_dir_all(&skill_dir).expect("create skill directory");
+            let skill_file = skill_dir.join("SKILL.md");
+            fs::write(
+                &skill_file,
+                format!(
+                    "---\nname: review-general\ndescription: >\n  Text\nallowed-tools:\n  - Read\n  - Bash(git log:*)\nmetadata:\n- Bash(git log:*)\n-\n{extra}---\nBody.\n"
+                ),
+            )
+            .expect("write skill");
+            let loaded = load_skill_from_file(&skill_file, "user".to_string());
+            assert_eq!(loaded.diagnostics.len(), warnings, "{extra}");
+            let skill = loaded.skill.expect("load skill");
+            assert_eq!(skill.name, "review-general");
+            assert_eq!(skill.description, "Text");
+        }
+    }
+
+    #[test]
+    fn argument_hint_is_a_known_skill_field() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let skill_dir = root.path().join("xp");
+        fs::create_dir_all(&skill_dir).expect("create skill directory");
+        let skill_file = skill_dir.join("SKILL.md");
+        fs::write(
+            &skill_file,
+            "---\nname: xp\ndescription: Text\nargument-hint: <tasks>\n---\nBody.\n",
+        )
+        .expect("write skill");
+        let loaded = load_skill_from_file(&skill_file, "user".to_string());
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        assert!(loaded.skill.is_some());
     }
 
     #[test]

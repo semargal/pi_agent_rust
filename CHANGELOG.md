@@ -71,6 +71,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **No false warnings for skill headers.**
+  List items such as `- Bash(git log:*)` in a skill header are no fields any more, and `argument-hint` is a known field.
 - **Delete rule matches real words.**
   The recursive-delete check now reads words and options, so harmless commands such as `git log --format=... -- ~/dir` or `docker run --rm` no longer count as `rm -rf`. Forms such as `$(rm -rf /)` and `a=-rf; rm $a /` stay blocked.
 - **Image paste on Wayland.**
