@@ -302,6 +302,62 @@ fn classify_recursive_delete_with_escaped_whitespace() {
     );
 }
 
+/// Classify one shell line the way the bash tool does.
+fn is_recursive_delete(line: &str) -> bool {
+    classify_dangerous_command("sh", &["-c".into(), line.into()])
+        .contains(&DangerousCommandClass::RecursiveDelete)
+}
+
+#[test]
+fn format_and_binary_names_are_not_a_recursive_delete() {
+    let lines = [
+        "git -C ~/dev/pi-rust log --format='%h %s' -- ~/dev/x",
+        "git log --format=%h -- ~/dev/x",
+        "docker run --rm -v ~/x:/x img -r -f",
+        "rm a.txt; find ~/x -printf %p",
+        "rm a.txt; ls ~/dev/pi-rust ~/dev/x-f",
+    ];
+    let wrong: Vec<_> = lines.iter().filter(|l| is_recursive_delete(l)).collect();
+    assert!(wrong.is_empty(), "wrongly classified: {wrong:?}");
+}
+
+#[test]
+fn real_recursive_deletes_stay_blocked() {
+    let lines = [
+        "rm -rf /",
+        "rm -r -f ~",
+        "rm -fr /*",
+        "rm --recursive --force /",
+        "rm --recursive /",
+        "rm --recurs --forc /",
+        "/bin/rm -rf /",
+        "sudo rm -rf ~/",
+        "xargs rm -rf /",
+        "x=rm; $x -rf /",
+        "rm -rf -- /",
+        "rm -Rf /",
+        "rm -rf ${HOME}",
+        "a=-rf; rm $a /",
+        "env -S'rm -rf /'",
+        "$(rm -rf /)",
+        "`rm -rf /`",
+        "${x:-rm} -rf /",
+        "ls --option=rm -rf /",
+        "rm $'-rf' /",
+        "rm ${a:--rf} /",
+        "rm $'--recursive' /",
+    ];
+    let missed: Vec<_> = lines.iter().filter(|l| !is_recursive_delete(l)).collect();
+    assert!(missed.is_empty(), "not classified: {missed:?}");
+}
+
+#[test]
+fn a_target_before_a_separator_is_found() {
+    let lines = ["rm -rf /; echo", "rm -rf /&&ls", "(rm -rf /)", "rm -rf /|cat"];
+    let missed: Vec<_> = lines.iter().filter(|l| !is_recursive_delete(l)).collect();
+    assert!(missed.is_empty(), "not classified: {missed:?}");
+}
+
 #[test]
 fn classify_safe_command_empty() {
     let classes = classify_dangerous_command("ls", &["-la".into()]);

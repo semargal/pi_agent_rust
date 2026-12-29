@@ -172,6 +172,36 @@ pub(super) fn normalize_command_for_classification(command: &str) -> String {
     normalized
 }
 
+/// Split a command into words at white space and shell separators.
+/// `{ }` and `$` stay inside a word, so `${home}` is one target.
+fn shell_words(lower: &str) -> impl Iterator<Item = &str> {
+    lower
+        .split(|c: char| c.is_whitespace() || ";&|()<>`".contains(c))
+        .filter(|w| !w.is_empty())
+}
+
+/// Parts of a word between characters outside `[a-z0-9_.-]`.
+fn word_parts(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c)))
+}
+
+/// True when a part, or a whole word, names the `rm` program.
+fn has_rm_part(text: &str) -> bool {
+    word_parts(text).any(|part| part.trim_start_matches('-') == "rm")
+}
+
+fn is_rm_word(word: &str) -> bool {
+    if let Some(long) = word.strip_prefix("--") {
+        // `--rm` (docker) is not rm; `--option=rm` is.
+        return long.split_once('=').is_some_and(|(_, value)| has_rm_part(value));
+    }
+    if word.starts_with('-') {
+        // `env -S'rm -rf /'` arrives as `-srm`.
+        return word.ends_with("rm");
+    }
+    has_rm_part(word)
+}
+
 pub(super) fn classify_recursive_delete(lower: &str) -> bool {
     // rm -rf /, rm -rf /*, rm -rf /., rm -rf ~, rm -rf ~/*, and
     // rm -rf --no-preserve-root variants. We deliberately do NOT match
@@ -179,34 +209,43 @@ pub(super) fn classify_recursive_delete(lower: &str) -> bool {
     // because those are legitimate admin targets; the classifier's
     // docstring is "targeting root or broad paths", not "any absolute
     // path under root".
-    if !lower.contains("rm") {
+    let words: Vec<&str> = shell_words(lower).collect();
+    if !words.iter().any(|w| is_rm_word(w)) {
         return false;
     }
-    // Detect recursive+force in any combination: -rf, -fr, --recursive,
-    // or separate flags like -r -f / -f -r.
-    let has_rf = lower.contains("-rf")
-        || lower.contains("-fr")
-        || lower.contains("--recursive")
-        || (lower.contains("-r") && lower.contains("-f"));
-    if !has_rf {
+    // Recursive+force: joined (-rf), separate (-r -f) or long options.
+    let (mut recursive, mut force, mut long_recursive) = (false, false, false);
+    for part in words.iter().flat_map(|w| word_parts(w)) {
+        // Parts like `$-rf`, `${a:--rf}` or `a=-rf` still hide an option.
+        if !part.starts_with('-') {
+            continue;
+        }
+        let name = part.trim_start_matches('-');
+        if name.len() >= 3 && ("recursive".starts_with(name) || "force".starts_with(name)) {
+            long_recursive |= name == "recursive";
+            recursive |= "recursive".starts_with(name);
+            force |= "force".starts_with(name);
+            continue;
+        }
+        // Only rm's own letters; `-printf` is not an rm option.
+        let end = name.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(name.len());
+        let letters = &name[..end];
+        if letters.chars().all(|c| "rfivdpwx".contains(c)) {
+            recursive |= letters.contains('r');
+            force |= letters.contains('f');
+        }
+    }
+    if !(long_recursive || (recursive && force)) {
         return false;
     }
-    // Tokenize the command so we can target-compare exactly. This rejects
-    // false positives like `rm -rf /home` while still catching the
-    // intended cases (`rm -rf /`, `rm -rf -- /`, `rm -rf /*`,
-    // `rm -rf /.`).
-    let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
-    let targets_root = tokens.iter().any(|t| {
-        // Match `/`, `/*`, `/.`, and `--` (rm treats `--` as end-of-options,
-        // so `rm -rf -- /` is a root delete even with the extra flag).
-        matches!(*t, "/" | "/*" | "/." | "--")
-    });
-    let targets_root_with_flag = lower.contains(" --no-preserve-root");
-    // Home directory: bare `~` or `~/*` (with trailing path or wildcard).
-    let targets_home = tokens.iter().any(|t| *t == "~" || t.starts_with("~/"));
-    // `$HOME` and `${HOME}` are also the home directory.
-    let targets_home_var = tokens.iter().any(|t| *t == "$home" || *t == "${home}");
-    targets_root || targets_root_with_flag || targets_home || targets_home_var
+    // Compare targets word by word. This rejects false positives like
+    // `rm -rf /home` while still catching `rm -rf /`, `rm -rf -- /`,
+    // `rm -rf /*` and `rm -rf /.`.
+    words.iter().any(|w| {
+        // `--` is a root delete too: rm treats it as end-of-options.
+        matches!(*w, "/" | "/*" | "/." | "--" | "--no-preserve-root" | "~" | "$home" | "${home}")
+            || w.starts_with("~/")
+    })
 }
 
 pub(super) fn classify_device_write(lower: &str) -> bool {
