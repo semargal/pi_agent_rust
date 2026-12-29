@@ -779,6 +779,11 @@ rquickjs-sys = { path = "vendor/rquickjs-sys" }
 # hides and shows the cursor on every repaint, so it flickers. The vendored copy
 # keeps it visible and steady. RPI_STEADY_CURSOR=0 skips the shape part.
 ftui-runtime = { path = "vendor/ftui-runtime" }
+# crossterm 0.29.0 with one change in src/event/sys/unix/parse.rs: the stock
+# parser waits for more bytes after the theme report `CSI ? 997 ; 1|2 n` and
+# swallows the next keys. The vendored copy records the report (see
+# `crossterm::event::color_scheme_report`) and drops it. Examples are removed.
+crossterm = { path = "vendor/crossterm" }
 
 # ---------------------------------------------------------------------------
 # Local development with sibling crates
