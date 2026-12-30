@@ -4259,7 +4259,7 @@ impl PiFtuiModel {
         // Enter, and hard-line counts miss soft wraps. Ask the actual widget
         // so its layout, viewport, and cursor use the same visual rows.
         u16::try_from(self.displayed_editor().visual_line_count_up_to(
-            width.saturating_sub(input_gutter(width)),
+            width.saturating_sub(input_gutter(width, self.helix.is_some())),
             usize::from(MAX_INPUT_ROWS),
         ))
         .unwrap_or(MAX_INPUT_ROWS)
@@ -4674,9 +4674,11 @@ impl PiFtuiModel {
             && self.login_pending.is_none()
             && (self.history_cursor.is_some()
                 || self.input.visual_line_count_up_to(
-                    self.input
-                        .rendered_width()
-                        .unwrap_or_else(|| self.term.0.saturating_sub(input_gutter(self.term.0))),
+                    self.input.rendered_width().unwrap_or_else(|| {
+                        self.term
+                            .0
+                            .saturating_sub(input_gutter(self.term.0, self.helix.is_some()))
+                    }),
                     2,
                 ) == 1)
     }
@@ -9703,7 +9705,7 @@ impl PiFtuiModel {
         true
     }
 
-    /// NOR, INS or SEL for the status row; `None` when the mode is off.
+    /// NOR, INS or SEL, drawn before the prompt; `None` when the mode is off.
     fn editor_mode_label(&self) -> Option<&'static str> {
         let hx = self.helix.as_ref()?;
         Some(match hx.mode() {
@@ -11452,7 +11454,7 @@ impl PiFtuiModel {
                         )]
                     }
                 } else {
-                    render_compact_status(snapshot, width, &self.palette, self.editor_mode_label())
+                    render_compact_status(snapshot, width, &self.palette)
                 }
             });
         if scope.is_some_and(|scope| {
@@ -11538,7 +11540,8 @@ impl PiFtuiModel {
 
         // Input editor while idle or answering an ask card; processing note
         // while the agent works uninterruptibly.
-        let (gutter, editor) = split_input_region(regions.input);
+        let mode_label = self.editor_mode_label();
+        let (gutter, editor) = split_input_region(regions.input, mode_label.is_some());
         if self.input_active() {
             if self
                 .web_remote
@@ -11558,11 +11561,13 @@ impl PiFtuiModel {
             .render(editor, frame);
         }
         if gutter.width > 0 {
-            Paragraph::new(Text::from_lines([ftui::text::Line::styled(
-                PROMPT_SYMBOL,
-                ftui::Style::new().fg(self.palette.accent),
-            )]))
-            .render(
+            let accent = ftui::Style::new().fg(self.palette.accent);
+            let mut spans = Vec::new();
+            if let Some(label) = mode_label.filter(|_| gutter.width > MODE_LABEL_CELLS) {
+                spans.push(ftui::text::Span::styled(format!("{label} "), accent.bold()));
+            }
+            spans.push(ftui::text::Span::styled(PROMPT_SYMBOL, accent));
+            Paragraph::new(Text::from_lines([ftui::text::Line::from_spans(spans)])).render(
                 Rect {
                     height: gutter.height.min(1),
                     ..gutter
@@ -15312,14 +15317,22 @@ async fn send_status_snapshot(
 /// The prompt mark drawn left of the editor; never part of the draft.
 const PROMPT_SYMBOL: &str = "❯ ";
 
-/// Cells left of the editor for [`PROMPT_SYMBOL`]; none on a very narrow row.
-fn input_gutter(width: u16) -> u16 {
-    if width < 10 { 0 } else { 2 }
+/// Cells for the mode label and its space; every label has three letters.
+const MODE_LABEL_CELLS: u16 = 4;
+
+/// Cells left of the editor for the mode label and [`PROMPT_SYMBOL`]. A narrow
+/// row drops the label first, then the symbol.
+fn input_gutter(width: u16, has_mode: bool) -> u16 {
+    match width {
+        0..10 => 0,
+        20.. if has_mode => 2 + MODE_LABEL_CELLS,
+        _ => 2,
+    }
 }
 
 /// Split the input region into the prompt gutter and the editor rect.
-fn split_input_region(region: Rect) -> (Rect, Rect) {
-    let gutter = input_gutter(region.width);
+fn split_input_region(region: Rect, has_mode: bool) -> (Rect, Rect) {
+    let gutter = input_gutter(region.width, has_mode);
     (
         Rect::new(region.x, region.y, gutter, region.height),
         Rect::new(
@@ -15355,7 +15368,6 @@ fn render_compact_status(
     snapshot: &crate::interactive::FtuiStatusSnapshot,
     width: usize,
     palette: &FtuiPalette,
-    editor_mode: Option<&str>,
 ) -> Vec<ftui::text::Span<'static>> {
     use ftui::text::wrap::truncate_with_ellipsis;
 
@@ -15434,14 +15446,6 @@ fn render_compact_status(
     };
     let size_shown = size.is_some();
     push(context, ftui::Style::new().fg(color), size);
-    // Only if it fits: the label never pushes a later segment out of order.
-    if let Some(label) = editor_mode {
-        push(
-            label.to_string(),
-            ftui::Style::new().bold().fg(palette.accent),
-            None,
-        );
-    }
     if !snapshot.mode.eq_ignore_ascii_case("act") {
         push(
             sanitize(&snapshot.mode).to_uppercase(),
@@ -22250,7 +22254,7 @@ mod tests {
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
         for width in 0..=100 {
-            let spans = render_compact_status(&snapshot, width, &FtuiPalette::default(), None);
+            let spans = render_compact_status(&snapshot, width, &FtuiPalette::default());
             assert!(spans.iter().map(ftui::text::Span::width).sum::<usize>() <= width);
             if width >= 24 {
                 assert!(spans.iter().any(|span| span.as_str() == "CTX ███░░ 65%"));
@@ -43271,49 +43275,61 @@ mod tests {
 
     // 21
     #[test]
-    fn the_status_row_shows_the_mode_and_keeps_its_layout() {
-        let snapshot = crate::interactive::FtuiStatusSnapshot {
-            model: String::from("GPT"),
-            mode: String::from("act"),
-            cwd: String::from("~/dev/infra"),
-            vcs: Some(String::from("main")),
-            context_pct: 42,
-            context_window: 500_000,
-            ..crate::interactive::FtuiStatusSnapshot::default()
-        };
+    fn the_mode_shows_once_before_the_prompt_mark() {
         let mut sim = helix_sim();
-        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(snapshot.clone())));
-        let shown = buffer_text(sim.capture_frame(100, 8), 100, 8);
-        assert!(
-            shown.contains("INS") && shown.contains("~/dev/infra"),
-            "{shown}"
+        sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+            crate::interactive::FtuiStatusSnapshot {
+                model: String::from("GPT"),
+                mode: String::from("act"),
+                ..crate::interactive::FtuiStatusSnapshot::default()
+            },
+        )));
+        type_str(&mut sim, "abc");
+        let check = |sim: &ProgramSimulator<PiFtuiModel>, label: &str| {
+            let (shown, _) = frame_with_cursor(sim.model(), 100, 8);
+            assert!(
+                shown
+                    .lines()
+                    .any(|row| row.starts_with(&format!("{label} ❯ abc"))),
+                "{shown}"
+            );
+            assert_eq!(shown.matches(label).count(), 1, "{shown}");
+        };
+        check(&sim, "INS");
+        assert_eq!(
+            frame_with_cursor(sim.model(), 100, 8).1.map(|c| c.0),
+            Some(9),
+            "the caret is after the label, the mark and the text"
         );
         tap(&mut sim, KeyCode::Escape);
-        assert!(buffer_text(sim.capture_frame(100, 8), 100, 8).contains("NOR"));
+        check(&sim, "NOR");
         type_str(&mut sim, "v");
-        assert!(buffer_text(sim.capture_frame(100, 8), 100, 8).contains("SEL"));
-        // without the setting there is no label
-        let (_tx, model) = new_model();
-        let mut plain = ProgramSimulator::new(model);
-        plain.init();
-        plain.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(snapshot.clone())));
-        let shown = buffer_text(plain.capture_frame(100, 8), 100, 8);
-        assert!(!shown.contains("INS") && !shown.contains("NOR"), "{shown}");
-        // narrow rows: never wider than the row; the label only takes free room
-        for width in 0..=100 {
-            let palette = FtuiPalette::default();
-            let plain = render_compact_status(&snapshot, width, &palette, None);
-            let with = render_compact_status(&snapshot, width, &palette, Some("NOR"));
-            let total: usize = with.iter().map(|span| display_width(span.as_str())).sum();
-            assert!(total <= width, "{width}: overflow");
-            let texts = |spans: &[ftui::text::Span<'static>]| -> Vec<String> {
-                spans.iter().map(|span| span.as_str().to_owned()).collect()
-            };
-            let (plain, with) = (texts(&plain), texts(&with));
-            if !with.iter().any(|text| text == "NOR") {
-                assert_eq!(plain, with, "{width}: no label means no change");
-            }
+        check(&sim, "SEL");
+    }
+
+    #[test]
+    fn a_narrow_row_drops_the_mode_label_before_the_prompt_mark() {
+        let mut sim = helix_sim();
+        type_str(&mut sim, "abc");
+        for width in 0..=30_u16 {
+            let (shown, _) = frame_with_cursor(sim.model(), width, 8);
+            assert_eq!(shown.contains("INS ❯ abc"), width >= 20, "{width}: {shown}");
+            assert_eq!(shown.contains("INS"), width >= 20, "{width}: {shown}");
+            assert_eq!(shown.contains("❯ abc"), width >= 10, "{width}: {shown}");
         }
+    }
+
+    #[test]
+    fn a_draft_wraps_under_its_own_text_beside_the_mode_label() {
+        // Twenty cells leave a fourteen cell editor.
+        let mut sim = helix_sim();
+        type_str(&mut sim, "abcdefghijklmnop");
+        assert_eq!(sim.model().input_rows_at_width(20), 2);
+        let (shown, _) = frame_with_cursor(sim.model(), 20, 8);
+        let rows: Vec<_> = shown.lines().map(str::trim_end).collect();
+        let at = rows.iter().position(|row| row.contains('❯')).unwrap();
+        assert_eq!(rows[at], "INS ❯ abcdefghijklmn", "{rows:?}");
+        assert_eq!(rows[at + 1], "      op", "{rows:?}");
     }
 
     // 22
@@ -43370,7 +43386,7 @@ mod tests {
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
         for palette in [dark, light] {
-            let spans = render_compact_status(&snapshot, 80, &palette, None);
+            let spans = render_compact_status(&snapshot, 80, &palette);
             assert_eq!(spans[0].as_str(), "Opus 5.6");
             let fg = |i: usize| spans[i].style.and_then(|style| style.fg);
             assert_eq!(fg(0), Some(palette.model));
@@ -43393,7 +43409,7 @@ mod tests {
             model: String::from("DeepSeek V4 Pro"),
             ..snapshot
         };
-        let spans = render_compact_status(&long, 14, &dark, None);
+        let spans = render_compact_status(&long, 14, &dark);
         let total: usize = spans.iter().map(|span| display_width(span.as_str())).sum();
         assert!(total <= 14, "{spans:?}");
         assert!(spans[0].as_str().ends_with('…'), "{spans:?}");
@@ -43403,7 +43419,7 @@ mod tests {
             model: String::from("GPT"),
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
-        let spans = render_compact_status(&plain, 40, &dark, None);
+        let spans = render_compact_status(&plain, 40, &dark);
         assert_eq!(spans[0].as_str(), "GPT");
         assert_eq!(spans[0].style.and_then(|style| style.fg), Some(dark.model));
     }
@@ -43418,7 +43434,7 @@ mod tests {
             context_window: window,
             ..crate::interactive::FtuiStatusSnapshot::default()
         };
-        render_compact_status(&snapshot, width, &FtuiPalette::default(), None)
+        render_compact_status(&snapshot, width, &FtuiPalette::default())
             .iter()
             .map(|span| span.as_str().to_owned())
             .collect()
@@ -43640,8 +43656,8 @@ mod tests {
             let rows = prompt_rows(&sim, width);
             let marked = rows.iter().any(|row| row.contains('❯'));
             assert_eq!(marked, width >= 10, "{width}: {rows:?}");
-            assert_eq!(input_gutter(width), if width >= 10 { 2 } else { 0 });
-            let (gutter, editor) = split_input_region(Rect::new(0, 0, width, 3));
+            assert_eq!(input_gutter(width, false), if width >= 10 { 2 } else { 0 });
+            let (gutter, editor) = split_input_region(Rect::new(0, 0, width, 3), false);
             assert_eq!(gutter.width + editor.width, width);
         }
     }

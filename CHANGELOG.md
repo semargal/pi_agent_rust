@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **The Helix mode shows before the prompt.**
+  `INS`, `NOR` or `SEL` is drawn left of the prompt mark and no longer in the status row. A row under 20 cells hides it.
+
 - **The theme follows the terminal while running.**
   With the theme `system`, `auto`, `light/dark` or unset, Pi changes its colors when the terminal switches between light and dark (terminal mode 2031), also over SSH and during an answer. `/theme` lists `system` first. A named theme, `--theme <name>` or an extension that sets a theme stops the following; `/theme auto` starts it again. This needs a patched `crossterm` (vendored), which also stops the report from swallowing the next keys. On a light theme, answers, code, links, quotes, the input line, tables and the usage colors now use light or darker colors that can be read on white (before, parts of them were white).
 
