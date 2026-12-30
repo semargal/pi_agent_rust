@@ -1,4 +1,7 @@
 /target/
+# Tests run in the folder of their package and leave files there.
+/crates/*/target/
+/crates/*/handoff_*
 target-*/
 target_*/
 .tmp/

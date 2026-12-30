@@ -996,7 +996,7 @@ impl Config {
 
     /// Resolve a config override path relative to the supplied cwd.
     #[must_use]
-    pub(crate) fn resolve_config_override_path(path: &Path, cwd: &Path) -> PathBuf {
+    pub fn resolve_config_override_path(path: &Path, cwd: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -2120,7 +2120,7 @@ pub(crate) fn parse_queue_mode(mode: Option<&str>) -> Option<QueueMode> {
     }
 }
 
-pub(crate) fn parse_queue_mode_or_default(mode: Option<&str>) -> QueueMode {
+pub fn parse_queue_mode_or_default(mode: Option<&str>) -> QueueMode {
     parse_queue_mode(mode).unwrap_or(QueueMode::OneAtATime)
 }
 

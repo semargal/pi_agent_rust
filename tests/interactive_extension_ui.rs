@@ -5,7 +5,7 @@
 //! - `parse_extension_ui_response`: confirm, select, input, editor, cancel, errors
 
 use pi::extensions::ExtensionUiRequest;
-use pi::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
+use pi_ui::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------

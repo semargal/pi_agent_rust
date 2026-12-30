@@ -259,7 +259,7 @@ fn matches_query(query: &str, key: &ModelKey) -> bool {
 }
 
 /// Case-insensitive subsequence match; whitespace in `pattern` is ignored.
-pub(crate) fn fuzzy_match(pattern: &str, value: &str) -> bool {
+pub fn fuzzy_match(pattern: &str, value: &str) -> bool {
     let needle_str = pattern.to_lowercase();
     let haystack_str = value.to_lowercase();
     let mut needle = needle_str.chars().filter(|c| !c.is_whitespace());

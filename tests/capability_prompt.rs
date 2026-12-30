@@ -20,7 +20,6 @@ use futures::stream;
 use pi::agent::{Agent, AgentConfig};
 use pi::config::Config;
 use pi::extensions::{ExtensionManager, ExtensionUiRequest, ExtensionUiResponse};
-use pi::interactive::{PiApp, PiMsg};
 use pi::keybindings::KeyBindings;
 use pi::model::{StreamEvent, Usage};
 use pi::models::ModelEntry;
@@ -28,6 +27,7 @@ use pi::provider::{Context, InputType, Model, ModelCost, Provider, StreamOptions
 use pi::resources::{ResourceCliOptions, ResourceLoader};
 use pi::session::Session;
 use pi::tools::ToolRegistry;
+use pi_ui::interactive::{PiApp, PiMsg};
 use serde_json::json;
 use std::collections::HashMap;
 use std::pin::Pin;

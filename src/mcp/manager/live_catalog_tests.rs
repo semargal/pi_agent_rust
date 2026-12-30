@@ -1,3 +1,4 @@
+use super::test_support::{fixture, meta, runtime};
 use super::*;
 use crate::agent::{Agent, AgentConfig};
 use crate::model::{
@@ -7,72 +8,6 @@ use crate::provider::{Context, Provider, StreamOptions, ToolDef};
 use crate::tools::{SharedToolRegistry, Tool, ToolOrigin, ToolOutput, ToolRegistry, ToolUpdate};
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::atomic::AtomicUsize;
-
-#[derive(Default)]
-struct CatalogState {
-    catalog: Mutex<Value>,
-    lists: AtomicUsize,
-    starts: AtomicUsize,
-    calls: Mutex<Vec<Value>>,
-    hold_list: AtomicBool,
-    list_started: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
-}
-
-struct CatalogTransport {
-    state: Arc<CatalogState>,
-    closed: AtomicBool,
-}
-
-#[async_trait]
-impl McpTransport for CatalogTransport {
-    // Guard scope is deliberate; tightening drops would change lock-hold semantics.
-    #[allow(clippy::significant_drop_in_scrutinee)]
-    async fn request(&self, method: &str, params: Value, _timeout: Duration) -> Result<Value> {
-        match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "serverInfo": {"name": "catalog-fixture", "version": "1"}
-            })),
-            "tools/list" => {
-                self.state.lists.fetch_add(1, Ordering::SeqCst);
-                if self.state.hold_list.load(Ordering::SeqCst) {
-                    if let Some(started) = McpManager::lock(&self.state.list_started).take() {
-                        let _ = started.send(());
-                    }
-                    return futures::future::pending().await;
-                }
-                Ok(McpManager::lock(&self.state.catalog).clone())
-            }
-            "tools/call" => {
-                McpManager::lock(&self.state.calls).push(params);
-                Ok(json!({"content":[{"type":"text","text":"called current catalog"}]}))
-            }
-            _ => Err(tool_err("MCP_PROTOCOL", "unexpected fixture method")),
-        }
-    }
-
-    async fn notify(&self, _method: &str, _params: Value) -> Result<()> {
-        Ok(())
-    }
-
-    fn is_alive(&self) -> bool {
-        !self.closed.load(Ordering::Acquire)
-    }
-
-    fn abort(&self) {
-        self.closed.store(true, Ordering::Release);
-    }
-
-    async fn close(&self) {
-        self.abort();
-    }
-
-    fn diagnostics_tail(&self) -> String {
-        String::new()
-    }
-}
 
 #[derive(Default)]
 struct CatalogProvider {
@@ -128,40 +63,6 @@ impl Provider for CatalogProvider {
     }
 }
 
-fn meta(name: &str, argument: &str) -> Value {
-    json!({"name":name,"description":format!("uses {argument}"),"inputSchema":{
-        "type":"object","properties":{argument:{"type":"string"}},
-        "required":[argument],"additionalProperties":false
-    }})
-}
-
-fn fixture(
-    temp: &tempfile::TempDir,
-    catalog: Value,
-) -> (Arc<McpManager>, Arc<ServerEntry>, Arc<CatalogState>) {
-    let (manager, entry) = super::tests::trusted_fixture_manager(temp);
-    let state = Arc::new(CatalogState {
-        catalog: Mutex::new(catalog),
-        ..Default::default()
-    });
-    let factory_state = Arc::clone(&state);
-    *McpManager::lock(&manager.inner.transport_factory) =
-        Some(Arc::new(move || -> Box<dyn McpTransport> {
-            factory_state.starts.fetch_add(1, Ordering::SeqCst);
-            Box::new(CatalogTransport {
-                state: Arc::clone(&factory_state),
-                closed: AtomicBool::new(false),
-            })
-        }));
-    (Arc::new(manager), entry, state)
-}
-
-fn runtime() -> asupersync::runtime::Runtime {
-    asupersync::runtime::RuntimeBuilder::current_thread()
-        .build()
-        .expect("runtime")
-}
-
 fn agent(provider: &Arc<CatalogProvider>) -> Agent {
     let provider: Arc<dyn Provider> = provider.clone();
     Agent::new(
@@ -169,78 +70,6 @@ fn agent(provider: &Arc<CatalogProvider>) -> Agent {
         ToolRegistry::from_tools(Vec::new()),
         AgentConfig::default(),
     )
-}
-
-#[cfg(feature = "ftui")]
-#[test]
-fn ftui_refresh_replaces_live_catalog_and_withdraws_failed_discovery() {
-    use crate::interactive::PiMsg;
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let (manager, _, state) = fixture(
-        &temp,
-        json!({"tools":[meta("echo","old_argument"),meta("removed","old")]}),
-    );
-    let registry = SharedToolRegistry::new(ToolRegistry::from_tools(Vec::new()));
-    let (sender, receiver) = std::sync::mpsc::channel();
-    runtime().block_on(async {
-        manager.test("fixture").await.expect("initial catalog");
-        crate::mcp::reconcile_tools(&manager, &registry);
-        let previous = registry.snapshot();
-        let previous_version = registry.version();
-        *McpManager::lock(&state.catalog) =
-            json!({"tools":[meta("echo","new_argument"),meta("added","new") ]});
-        crate::interactive_ftui::run_mcp_registry_command(
-            &manager,
-            &registry,
-            "refresh",
-            Some("fixture"),
-            &sender,
-        )
-        .await;
-        assert!(matches!(
-            receiver.try_recv().expect("refresh result"),
-            PiMsg::System(message) if message.contains("refreshed: 2 tool(s)")
-        ));
-        let current = registry.snapshot();
-        assert!(registry.version() > previous_version);
-        assert!(current.get("mcp__fixture__removed").is_none());
-        assert!(current.get("mcp__fixture__added").is_some());
-        assert_eq!(
-            current.get("mcp__fixture__echo").unwrap().parameters()["required"],
-            json!(["new_argument"])
-        );
-        assert!(previous.get("mcp__fixture__removed").is_some());
-        assert_eq!(
-            previous.get("mcp__fixture__echo").unwrap().parameters()["required"],
-            json!(["old_argument"])
-        );
-        // A failed catalog refresh must withdraw the last catalog, even
-        // though this command never starts a provider request to do it later.
-        *McpManager::lock(&state.catalog) = json!({"tools":[{"name":"invalid"}]});
-        crate::interactive_ftui::run_mcp_registry_command(
-            &manager,
-            &registry,
-            "refresh",
-            Some("fixture"),
-            &sender,
-        )
-        .await;
-        assert!(matches!(
-            receiver.try_recv().expect("refresh failure"),
-            PiMsg::AgentError(message) if message.contains("MCP_PROTOCOL")
-        ));
-        assert!(registry.snapshot().tools().is_empty());
-        assert!(
-            McpManager::lock(&state.calls).is_empty(),
-            "no tool execution"
-        );
-        assert!(
-            receiver.try_recv().is_err(),
-            "no model turn or duplicate result"
-        );
-        assert!(manager.shutdown_all().await.is_empty());
-    });
 }
 
 #[test]

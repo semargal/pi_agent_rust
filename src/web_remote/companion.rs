@@ -479,9 +479,9 @@ impl CompanionHandle {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_delivered_proposal(&self, text: &str) -> PromptProposal {
-        tests::delivered_proposal(self, text)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_delivered_proposal(&self, text: &str) -> PromptProposal {
+        test_support::delivered_proposal(self, text)
     }
 }
 
@@ -496,5 +496,7 @@ fn random_token() -> io::Result<String> {
     Ok(crate::package_manager::hex_encode(&bytes))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 #[cfg(test)]
 mod tests;

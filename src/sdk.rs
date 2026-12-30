@@ -3104,7 +3104,7 @@ fn rpc_error_from_response(response: &Value, command: &str) -> Error {
 /// Dropping this token cancels preparation and releases mutation admission.
 /// Install the candidate before consuming the old handle and token with
 /// `commit_resource_shutdown`.
-pub(crate) struct PreparedSessionShutdown {
+pub struct PreparedSessionShutdown {
     owner_session_id: String,
     owner: asupersync::Cx,
     cost_budget: Option<crate::cost::CostBudget>,
@@ -3117,14 +3117,14 @@ pub(crate) struct PreparedSessionShutdown {
 impl PreparedSessionShutdown {
     /// The saved source account and ancestry that a fork must retain before
     /// its first save. Cloning it does not activate a candidate writer.
-    pub(crate) fn prepared_cost_budget(&self) -> Option<&crate::cost::CostBudget> {
+    pub fn prepared_cost_budget(&self) -> Option<&crate::cost::CostBudget> {
         self.cost_budget.as_ref()
     }
 
     /// Persist a shared candidate's ancestry, then acknowledge the source
     /// handoff as the final action. The caller must install it synchronously
     /// after this succeeds; dropping a preparation leaves the source live.
-    pub(crate) async fn retire_cost_for(&self, replacement: &mut AgentSessionHandle) -> Result<()> {
+    pub async fn retire_cost_for(&self, replacement: &mut AgentSessionHandle) -> Result<()> {
         let Some(budget) = &self.cost_budget else {
             return Ok(());
         };
@@ -3204,7 +3204,7 @@ impl SessionResourceShutdown {
     /// A replacement may start its MCP manager only after the previous
     /// manager's absence or complete release has been established.
     #[must_use]
-    pub(crate) const fn permits_replacement_mcp_activation(&self) -> bool {
+    pub const fn permits_replacement_mcp_activation(&self) -> bool {
         matches!(
             self.mcp,
             McpShutdownOutcome::NotOwned | McpShutdownOutcome::Released
@@ -3219,7 +3219,7 @@ impl SessionResourceShutdown {
         self.failures.iter().map(String::as_str)
     }
 
-    pub(crate) fn fail(&mut self, message: String) {
+    pub fn fail(&mut self, message: String) {
         self.failures.push(message);
     }
 }
@@ -3282,10 +3282,7 @@ impl AgentSessionHandle {
     /// Only the native settings owner updates an already-running session,
     /// after its setting has been saved successfully.
     #[cfg(feature = "ftui")]
-    pub(crate) const fn set_file_argument_options(
-        &mut self,
-        options: crate::tools::FileArgumentOptions,
-    ) {
+    pub const fn set_file_argument_options(&mut self, options: crate::tools::FileArgumentOptions) {
         self.file_argument_options = options;
     }
 
@@ -3298,7 +3295,7 @@ impl AgentSessionHandle {
 
     /// Permanently remove this deferred session's MCP manager when the
     /// predecessor's singleton transports were not proven released.
-    pub(crate) fn disable_mcp(&mut self) {
+    pub fn disable_mcp(&mut self) {
         self.session.clear_mcp_manager();
     }
 
@@ -3309,7 +3306,7 @@ impl AgentSessionHandle {
     // `&mut self` is deliberate: the preflight must hold exclusive access to
     // the handle while ownership is captured, even though no field is mutated.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(crate) async fn preflight_replacement(
+    pub async fn preflight_replacement(
         &mut self,
     ) -> std::result::Result<PreparedSessionShutdown, SessionResourceShutdown> {
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
@@ -3490,14 +3487,15 @@ impl AgentSessionHandle {
             {
                 let save = async {
                     let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                    let mut session = self
-                        .session
-                        .session
-                        .lock(cx.cx())
-                        .await
-                        .map_err(|error| {
-                            Error::session(format!("final shutdown session lock failed: {error}"))
-                        })?;
+                    // Owned, so a caller may run the shutdown on any thread.
+                    let mut session = asupersync::sync::OwnedMutexGuard::lock(
+                        Arc::clone(&self.session.session),
+                        cx.cx(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        Error::session(format!("final shutdown session lock failed: {error}"))
+                    })?;
                     session.flush_autosave_on_shutdown().await
                 };
                 let result = asupersync::time::timeout(
@@ -3552,7 +3550,7 @@ impl AgentSessionHandle {
 
     /// Consume an old handle after its prepared replacement has become current,
     /// attempting every independent runtime resource family even after errors.
-    pub(crate) async fn commit_resource_shutdown(
+    pub async fn commit_resource_shutdown(
         self,
         prepared: PreparedSessionShutdown,
     ) -> SessionResourceShutdown {
@@ -3582,7 +3580,7 @@ impl AgentSessionHandle {
     /// Exhaustively discard a newly prepared handle that was never committed.
     /// Its session state is intentionally not autosaved, but every owner-scoped
     /// runtime family is still attempted without process-wide job cleanup.
-    pub(crate) async fn discard_uncommitted_resources(self) -> SessionResourceShutdown {
+    pub async fn discard_uncommitted_resources(self) -> SessionResourceShutdown {
         // Retire this candidate's live registry without resolving the saved
         // owner. A same-ID active handle retains its independent resources,
         // even when the discarded candidate's store cannot be locked.
@@ -3711,7 +3709,7 @@ impl AgentSessionHandle {
     /// exact Agent. Session replacement calls this only after the previous
     /// handle has been dropped, preventing overlapping singleton transports.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(crate) async fn activate_mcp(&mut self) {
+    pub async fn activate_mcp(&mut self) {
         let Some(manager) = self.mcp_manager() else {
             return;
         };
@@ -3882,7 +3880,7 @@ impl AgentSessionHandle {
 
     /// A terminal's explicit selection also permits its existing native
     /// ad-hoc model syntax, without broadening the public SDK contract.
-    pub(crate) async fn set_model_from_origin(
+    pub async fn set_model_from_origin(
         &mut self,
         provider: &str,
         model_id: &str,
@@ -3898,7 +3896,7 @@ impl AgentSessionHandle {
     /// Frontends use the same owned automatic planning-role selection.
     /// Preserve prewalk, but retire an older fallback cycle only after durable
     /// install: its cooldown must not silently replace the selected planner.
-    pub(crate) async fn set_plan_role_model(
+    pub async fn set_plan_role_model(
         &mut self,
         provider: &str,
         model: &str,
@@ -4728,7 +4726,7 @@ impl AgentSessionHandle {
         .await
     }
 
-    pub(crate) async fn execute_extension_interaction_with_abort(
+    pub async fn execute_extension_interaction_with_abort(
         &mut self,
         interaction: crate::extensions::ExtensionInteraction,
         timeout_ms: u64,
@@ -5388,7 +5386,7 @@ pub async fn create_agent_session(options: SessionOptions) -> Result<AgentSessio
 /// old handle, then call [`AgentSessionHandle::activate_mcp`] so singleton MCP
 /// servers are never live in both sessions at once (bd-vjfol).
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn create_agent_session_deferred_mcp(
+pub async fn create_agent_session_deferred_mcp(
     options: SessionOptions,
 ) -> Result<AgentSessionHandle> {
     let requested_cwd = match options.working_directory.as_deref() {

@@ -1681,7 +1681,7 @@ pub fn resolve_prewalk_model_spec(
 
 /// Execute a user-authored prewalk command through the owning SDK session.
 /// Both frontends share selection, validation, restart, and status behavior.
-pub(crate) async fn run_prewalk_command(
+pub async fn run_prewalk_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     input: &str,
     config: &Config,

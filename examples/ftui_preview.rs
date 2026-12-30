@@ -1,6 +1,6 @@
 //! Interactive preview of the `FrankenTUI` migration stack (`bd-cv653.9.1`).
 //!
-//! Runs [`pi::interactive_ftui::PiFtuiModel`] on the real ftui runtime with a
+//! Runs [`pi_ui::interactive_ftui::PiFtuiModel`] on the real ftui runtime with a
 //! scripted fake agent, so the ported surfaces (layout regions, tail-follow
 //! scroll, `TextArea` editor, submit round-trip, status chrome, sanitize) can
 //! be exercised on an actual terminal before the launch-path integration
@@ -17,9 +17,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use pi::interactive::PiMsg;
-use pi::interactive_ftui::{PiFtuiModel, UiCommand};
 use pi::model::StopReason;
+use pi_ui::interactive::PiMsg;
+use pi_ui::interactive_ftui::{PiFtuiModel, UiCommand};
 
 fn main() -> std::io::Result<()> {
     // UI → agent (submitted commands) and agent → UI (PiMsg events).
@@ -115,7 +115,7 @@ fn main() -> std::io::Result<()> {
 
     let model = PiFtuiModel::new(agent_rx)
         .with_submit_channel(submit_tx)
-        .with_palette(pi::interactive_ftui::FtuiPalette::from_theme(
+        .with_palette(pi_ui::interactive_ftui::FtuiPalette::from_theme(
             &pi::theme::Theme::dark(),
         ));
     ftui::App::fullscreen(model).with_mouse().run()

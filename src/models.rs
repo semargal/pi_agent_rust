@@ -1946,7 +1946,7 @@ pub fn model_catalog_cache_fingerprint() -> u64 {
     })
 }
 
-pub(crate) fn normalize_api_key_opt(api_key: Option<String>) -> Option<String> {
+pub fn normalize_api_key_opt(api_key: Option<String>) -> Option<String> {
     api_key.and_then(|key| {
         let trimmed = key.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -2074,7 +2074,7 @@ pub(crate) fn model_has_resolved_key(entry: &ModelEntry) -> bool {
         .is_some_and(|value| !value.trim().is_empty())
 }
 
-pub(crate) fn model_entry_is_ready(entry: &ModelEntry) -> bool {
+pub fn model_entry_is_ready(entry: &ModelEntry) -> bool {
     match model_has_gitlab_header_auth(entry) {
         Ok(true) => true,
         Ok(false) => !model_requires_configured_credential(entry) || model_has_resolved_key(entry),
@@ -2144,8 +2144,8 @@ where
 }
 
 impl ModelRegistry {
-    #[cfg(test)]
-    pub(crate) fn from_entries_for_tests(entries: Vec<ModelEntry>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_entries_for_tests(entries: Vec<ModelEntry>) -> Self {
         Self {
             models: entries,
             error: None,
@@ -2539,7 +2539,7 @@ impl ModelRegistry {
         })
     }
 
-    pub(crate) fn merge_missing_entries(&mut self, entries: Vec<ModelEntry>) {
+    pub fn merge_missing_entries(&mut self, entries: Vec<ModelEntry>) {
         let key = |entry: &ModelEntry| {
             (
                 entry.model.provider.trim().to_ascii_lowercase(),
@@ -11956,19 +11956,19 @@ mod tests {
             match variant {
                 "provider" => config["headers"] = authorization,
                 "compatibility" => {
-                    config["compat"] = serde_json::json!({"customHeaders": authorization})
+                    config["compat"] = serde_json::json!({"customHeaders": authorization});
                 }
                 "model" => config["models"][0]["headers"] = authorization,
                 "override" => {
                     config["modelOverrides"] =
-                        serde_json::json!({"duo-header-fixture": {"headers": authorization}})
+                        serde_json::json!({"duo-header-fixture": {"headers": authorization}});
                 }
                 "conflict" => {
-                    config["headers"] = serde_json::json!({"Authorization": "Bearer one", "authorization": "Bearer two"})
+                    config["headers"] = serde_json::json!({"Authorization": "Bearer one", "authorization": "Bearer two"});
                 }
                 "invalid" => {
                     config["headers"] =
-                        serde_json::json!({"Authorization": "Bearer private\r\nX-Injected: secret"})
+                        serde_json::json!({"Authorization": "Bearer private\r\nX-Injected: secret"});
                 }
                 _ => unreachable!("known fixture variant"),
             }

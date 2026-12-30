@@ -21,7 +21,7 @@ mod continuation;
 mod driver;
 mod reconciliation;
 mod rpc;
-pub(crate) mod terminal;
+pub mod terminal;
 pub use driver::{GoalControl, GoalDecision, GoalRun, GoalRunReport, GoalRunStop, GoalSession};
 pub use reconciliation::GoalReconciliation;
 pub(crate) use rpc::{rpc_goal_command, rpc_goal_state};

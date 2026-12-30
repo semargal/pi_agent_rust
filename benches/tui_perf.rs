@@ -24,7 +24,6 @@ use bubbletea::{Message, Model as BubbleteaModel};
 use futures::stream;
 use pi::agent::{Agent, AgentConfig};
 use pi::config::Config;
-use pi::interactive::{ConversationMessage, MessageRole, PiApp, PiMsg};
 use pi::keybindings::KeyBindings;
 use pi::model::{StreamEvent, Usage};
 use pi::models::ModelEntry;
@@ -32,6 +31,7 @@ use pi::provider::{Context, InputType, Model, ModelCost, Provider, StreamOptions
 use pi::resources::{ResourceCliOptions, ResourceLoader};
 use pi::session::Session;
 use pi::tools::ToolRegistry;
+use pi_ui::interactive::{ConversationMessage, MessageRole, PiApp, PiMsg};
 
 // ---------------------------------------------------------------------------
 // Shared runtime (reused across benchmarks)

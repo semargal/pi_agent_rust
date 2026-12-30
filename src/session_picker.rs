@@ -392,7 +392,7 @@ fn scan_sessions_on_disk(
     }
 }
 
-pub(crate) fn delete_session_file(path: &Path) -> Result<()> {
+pub fn delete_session_file(path: &Path) -> Result<()> {
     delete_session_file_with_trash_cmd(path, "trash")
 }
 

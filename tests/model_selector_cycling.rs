@@ -18,10 +18,6 @@ use common::TestHarness;
 use futures::stream;
 use pi::agent::{Agent, AgentConfig};
 use pi::config::Config;
-use pi::interactive::{
-    PiApp, PiMsg, model_entry_matches, parse_scoped_model_patterns, resolve_scoped_model_entries,
-    strip_thinking_level_suffix,
-};
 use pi::keybindings::KeyBindings;
 use pi::model::{StreamEvent, Usage};
 use pi::models::ModelEntry;
@@ -29,6 +25,10 @@ use pi::provider::{Context, InputType, Model, ModelCost, Provider, StreamOptions
 use pi::resources::{ResourceCliOptions, ResourceLoader};
 use pi::session::Session;
 use pi::tools::ToolRegistry;
+use pi_ui::interactive::{
+    PiApp, PiMsg, model_entry_matches, parse_scoped_model_patterns, resolve_scoped_model_entries,
+    strip_thinking_level_suffix,
+};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};

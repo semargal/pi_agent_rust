@@ -31,7 +31,10 @@ rustPlatform.buildRustPackage {
     "clipboard"
     "image-resize"
   ];
+  # The program is in its own package, above the core and the terminal front-end.
   cargoBuildFlags = [
+    "--package"
+    "pi_cli"
     "--bin"
     "pi"
   ];

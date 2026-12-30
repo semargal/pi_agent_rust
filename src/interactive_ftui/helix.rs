@@ -7,6 +7,10 @@
 //! Positions are byte offsets at grapheme boundaries; inside a command they
 //! are grapheme indices, so no command slices inside a cluster.
 
+// Selection math: a = anchor, h = head, d = document, c = key, r = range.
+#![allow(clippy::many_single_char_names)]
+
+use std::cmp::Ordering;
 use std::ops::Range as Span;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -132,9 +136,9 @@ impl R {
         if self.h > self.a { self.h - 1 } else { self.h }
     }
     /// Move the block cursor to `i`, keeping a one-cell minimum (as hx).
-    fn put(self, d: &Doc, i: usize, extend: bool) -> R {
+    fn put(self, d: &Doc, i: usize, extend: bool) -> Self {
         if !extend {
-            return R::point(i);
+            return Self::point(i);
         }
         let a = if self.h >= self.a && i < self.a {
             d.next(self.a)
@@ -144,14 +148,14 @@ impl R {
             self.a
         };
         if a <= i {
-            R { a, h: d.next(i) }
+            Self { a, h: d.next(i) }
         } else {
-            R { a, h: i }
+            Self { a, h: i }
         }
     }
-    fn min1(self, d: &Doc) -> R {
+    fn min1(self, d: &Doc) -> Self {
         if self.a == self.h {
-            R {
+            Self {
                 a: self.a,
                 h: d.next(self.h),
             }
@@ -159,8 +163,8 @@ impl R {
             self
         }
     }
-    fn clamp(self, d: &Doc) -> R {
-        R {
+    fn clamp(self, d: &Doc) -> Self {
+        Self {
             a: self.a.min(d.n()),
             h: self.h.min(d.n()),
         }
@@ -488,7 +492,7 @@ impl Helix {
     }
 
     /// Back to insert mode, e.g. after a send or a new draft.
-    pub fn to_insert(&mut self) {
+    pub fn back_to_insert(&mut self) {
         self.mode = Mode::Insert;
         self.count = None;
         self.pending = Pending::None;
@@ -537,13 +541,13 @@ impl Helix {
             return (d.byte(r.h), None);
         }
         let r = r.min1(&d);
-        if r.h > r.a {
-            let c = r.h - 1;
-            (d.byte(c), (r.a != c).then(|| d.byte(r.a)))
-        } else if r.h < r.a {
-            (d.byte(r.h), (r.a != r.h + 1).then(|| d.byte(r.a)))
-        } else {
-            (d.byte(r.h), None)
+        match r.h.cmp(&r.a) {
+            Ordering::Greater => {
+                let c = r.h - 1;
+                (d.byte(c), (r.a != c).then(|| d.byte(r.a)))
+            }
+            Ordering::Less => (d.byte(r.h), (r.a != r.h + 1).then(|| d.byte(r.a))),
+            Ordering::Equal => (d.byte(r.h), None),
         }
     }
 
@@ -600,10 +604,9 @@ impl Helix {
         let caret = d.idx(view.caret);
         let r = match self.session.take() {
             Some(Session { base, kind }) => {
-                let delta = view.text.len() as isize - base.text.len() as isize;
                 let r = match kind {
                     Kind::Before { to } => {
-                        let anchor = d.idx((to as isize + delta).max(0) as usize);
+                        let anchor = d.idx((to + view.text.len()).saturating_sub(base.text.len()));
                         if anchor > caret {
                             R {
                                 a: anchor,
@@ -1065,7 +1068,7 @@ impl Helix {
             };
         }
         self.range = cur.range;
-        let edit = (cur.text != text).then(|| Edit {
+        let edit = (cur.text != text).then_some(Edit {
             range: 0..text.len(),
             text: cur.text,
         });

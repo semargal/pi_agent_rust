@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 pub(crate) mod rpc;
 mod session;
 pub use session::{PlanChange, PlanPersistence, SessionPlanReview};
-pub(crate) use session::{
+pub use session::{
     bind_recovered_plan_submission, inherit_fork_checkpoint, replacement_system_prompt,
     startup_plan_mode,
 };
@@ -27,7 +27,7 @@ pub(crate) use session::{
 /// return a validation error must keep an unreadable branch read-only.
 /// Transactional session installers use `startup_plan_mode` before committing
 /// the candidate so an invalid checkpoint preserves the departing session.
-pub(crate) fn replayed_plan_mode(session: &crate::session::Session) -> PlanMode {
+pub fn replayed_plan_mode(session: &crate::session::Session) -> PlanMode {
     startup_plan_mode(session).unwrap_or(PlanMode::Planning)
 }
 
@@ -229,7 +229,7 @@ pub struct PlanState {
 /// model-role ownership; ordinary appends and plan decisions keep it.
 /// Retaining the allocation prevents ABA without invalidating a plan review.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PlanContextOrigin(Arc<()>);
+pub struct PlanContextOrigin(Arc<()>);
 
 /// An immutable review of one specific submission, shared without copying its
 /// text. A new submission gets a new identity even when its bytes are identical.
@@ -291,14 +291,14 @@ impl PlanState {
             .map_or(PlanMode::Planning, |inner| inner.mode)
     }
 
-    pub(crate) fn context_origin(&self) -> Option<PlanContextOrigin> {
+    pub fn context_origin(&self) -> Option<PlanContextOrigin> {
         self.inner
             .read()
             .ok()
             .map(|inner| inner.context_origin.clone())
     }
 
-    pub(crate) fn accepts_context_origin(&self, origin: &PlanContextOrigin) -> bool {
+    pub fn accepts_context_origin(&self, origin: &PlanContextOrigin) -> bool {
         self.inner
             .read()
             .is_ok_and(|inner| Arc::ptr_eq(&inner.context_origin.0, &origin.0))

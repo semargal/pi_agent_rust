@@ -241,7 +241,7 @@ fn require_no_plan(session: &Session, live: PlanMode) -> Result<()> {
 }
 
 /// Lifecycle-only tests need no control sink. Production supplies one below.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run(handle: &mut AgentSessionHandle, args: &str) -> Result<String> {
     run_with_control(handle, args, |_| {}).await
 }

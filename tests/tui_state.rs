@@ -15,7 +15,6 @@ use pi::extensions::{
     ExtensionManager, ExtensionUiRequest, JsExtensionLoadSpec, JsExtensionRuntimeHandle,
 };
 use pi::extensions_js::PiJsRuntimeConfig;
-use pi::interactive::{ConversationMessage, MessageRole, PendingInput, PiApp, PiMsg};
 use pi::keybindings::KeyBindings;
 use pi::mcp::McpManager;
 use pi::model::{
@@ -27,6 +26,7 @@ use pi::provider::{Context, InputType, Model, ModelCost, Provider, StreamOptions
 use pi::resources::{ResourceCliOptions, ResourceLoader};
 use pi::session::{Session, SessionEntry, SessionMessage, encode_cwd};
 use pi::tools::ToolRegistry;
+use pi_ui::interactive::{ConversationMessage, MessageRole, PendingInput, PiApp, PiMsg};
 use regex::Regex;
 use serde_json::json;
 use std::collections::HashMap;

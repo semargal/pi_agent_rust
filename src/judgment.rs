@@ -455,7 +455,7 @@ impl Judge {
 
 /// Reuse the strict completion decoder for local artifacts. This performs no
 /// provider I/O: bytes, duplicate keys, nesting and node counts stay bounded.
-pub(crate) fn decode_bounded_json(text: &str, limit: usize) -> Result<Value> {
+pub fn decode_bounded_json(text: &str, limit: usize) -> Result<Value> {
     if text.len() > limit {
         return Err(Error::validation("bounded JSON input exceeds byte limit"));
     }

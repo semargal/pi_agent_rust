@@ -10,6 +10,11 @@ use std::path::Path;
 /// Crate version baked in at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Commit and time of the build. The program shows them, but only this crate
+/// has the build script that sets them.
+pub const BUILD_GIT_SHA: Option<&str> = option_env!("VERGEN_GIT_SHA");
+pub const BUILD_TIMESTAMP: Option<&str> = option_env!("VERGEN_BUILD_TIMESTAMP");
+
 /// Unix read permission bit within an owner/group/other mode class.
 pub(crate) const UNIX_ACCESS_READ: u32 = 0o4;
 /// Unix write permission bit within an owner/group/other mode class.

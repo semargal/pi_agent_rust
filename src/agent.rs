@@ -724,7 +724,7 @@ pub fn iteration_handoff_steering_text(current: usize, max: usize) -> String {
 /// Recognize only the synthetic successful boundary message emitted by the
 /// run-time cap. Frontends must publish it after AgentSession persistence has
 /// succeeded, rather than rendering its pre-save MessageStart/MessageEnd.
-pub(crate) fn time_cap_marker(message: &AssistantMessage) -> Option<&str> {
+pub fn time_cap_marker(message: &AssistantMessage) -> Option<&str> {
     if message.stop_reason != StopReason::Stop
         || !message.api.is_empty()
         || !message.provider.is_empty()
@@ -2817,7 +2817,7 @@ impl Agent {
 
     /// Credential rules shared with project-memory command projections.
     #[must_use]
-    pub(crate) const fn secrets_settings(&self) -> Option<&crate::secrets::SecretsSettings> {
+    pub const fn secrets_settings(&self) -> Option<&crate::secrets::SecretsSettings> {
         self.config.secrets.as_ref()
     }
 
@@ -7368,7 +7368,7 @@ impl Agent {
     /// Observe the same privacy state that is refreshed before live agent
     /// events are published, without borrowing the agent while it is running.
     #[cfg(feature = "ftui")]
-    pub(crate) fn web_remote_privacy_state(&self) -> Arc<StdMutex<compaction::CompactionPrivacy>> {
+    pub fn web_remote_privacy_state(&self) -> Arc<StdMutex<compaction::CompactionPrivacy>> {
         Arc::clone(&self.compaction_privacy_state)
     }
 
@@ -7384,7 +7384,7 @@ impl Agent {
     /// Screen bounded auxiliary fields against both configured policy and
     /// credentials learned earlier in this conversation. The disposable
     /// projection never mutates the live vault or exports its reversible IDs.
-    pub(crate) fn project_auxiliary_inputs(
+    pub fn project_auxiliary_inputs(
         &self,
         parts: &[&str],
         privacy: &crate::text_completion::AuxiliaryPrivacy,
@@ -8508,7 +8508,7 @@ impl Drop for AtomicBoolGuard {
 /// Provider and extension callbacks may inspect or change the store while a
 /// summary runs. These bytes remain local and are checked under the store lock.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SessionEditSnapshot {
+pub struct SessionEditSnapshot {
     path: Option<PathBuf>,
     session_dir: Option<PathBuf>,
     leaf_id: Option<String>,
@@ -8516,7 +8516,7 @@ pub(crate) struct SessionEditSnapshot {
 }
 
 impl SessionEditSnapshot {
-    pub(crate) fn capture(session: &Session) -> Result<Self> {
+    pub fn capture(session: &Session) -> Result<Self> {
         Ok(Self {
             path: session.path.clone(),
             session_dir: session.session_dir.clone(),
@@ -8909,7 +8909,7 @@ impl Drop for SessionInputSourceGuard<'_> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderAdmissionGate {
+pub struct ProviderAdmissionGate {
     permit: Arc<Mutex<()>>,
     reason: Arc<StdMutex<Option<String>>>,
 }
@@ -8924,14 +8924,14 @@ impl Default for ProviderAdmissionGate {
 }
 
 impl ProviderAdmissionGate {
-    pub(crate) fn reason(&self) -> Option<String> {
+    pub fn reason(&self) -> Option<String> {
         self.reason
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn ensure_allowed(&self) -> Result<()> {
+    pub fn ensure_allowed(&self) -> Result<()> {
         if let Some(reason) = self.reason() {
             return Err(Error::session_persistence(format!(
                 "provider re-entry is quarantined after an indeterminate Session transition: {reason}"
@@ -8940,21 +8940,21 @@ impl ProviderAdmissionGate {
         Ok(())
     }
 
-    pub(crate) fn block(&self, reason: String) {
+    pub fn block(&self, reason: String) {
         *self
             .reason
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
     }
 
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         *self
             .reason
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    pub(crate) async fn acquire(&self, cx: &asupersync::Cx) -> Result<OwnedMutexGuard<()>> {
+    pub async fn acquire(&self, cx: &asupersync::Cx) -> Result<OwnedMutexGuard<()>> {
         OwnedMutexGuard::lock(Arc::clone(&self.permit), cx)
             .await
             .map_err(|err| Error::session(format!("provider admission lock failed: {err}")))
@@ -8963,7 +8963,7 @@ impl ProviderAdmissionGate {
     /// Reserve provider admission before acquiring Session-action authority.
     /// Preparing or declining a swap does not quarantine the session; the
     /// shared transition code marks uncertainty at its persistence boundary.
-    pub(crate) async fn acquire_transition_authority(
+    pub async fn acquire_transition_authority(
         &self,
         cx: &asupersync::Cx,
     ) -> Result<ProviderTransitionAuthority> {
@@ -8991,7 +8991,7 @@ impl ProviderAdmissionGate {
 /// Proof that a caller owns this gate's provider permit. Recovery keeps this
 /// authority while acquiring Session-action admission, then uses the same
 /// transition machinery without recursively acquiring the provider mutex.
-pub(crate) struct ProviderTransitionAuthority {
+pub struct ProviderTransitionAuthority {
     gate: ProviderAdmissionGate,
     _permit: OwnedMutexGuard<()>,
     abort: Option<AbortSignal>,
@@ -9052,7 +9052,7 @@ impl<'a> ProviderSwapAdmission<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SessionActionAdmissionGate {
+pub struct SessionActionAdmissionGate {
     permit: Arc<Mutex<()>>,
     origin_source: SessionActionOriginSource,
     #[cfg(test)]
@@ -9083,19 +9083,19 @@ impl Default for SessionActionAdmissionGate {
 }
 
 impl SessionActionAdmissionGate {
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.origin_source.generation()
     }
 
-    pub(crate) fn origin_source(&self) -> SessionActionOriginSource {
+    pub fn origin_source(&self) -> SessionActionOriginSource {
         self.origin_source.clone()
     }
 
-    pub(crate) fn capture_origin(&self) -> SessionActionOrigin {
+    pub fn capture_origin(&self) -> SessionActionOrigin {
         self.origin_source.capture()
     }
 
-    pub(crate) async fn acquire(&self, cx: &asupersync::Cx) -> Result<OwnedMutexGuard<()>> {
+    pub async fn acquire(&self, cx: &asupersync::Cx) -> Result<OwnedMutexGuard<()>> {
         OwnedMutexGuard::lock(Arc::clone(&self.permit), cx)
             .await
             .map_err(|err| Error::session(format!("session action admission lock failed: {err}")))
@@ -9125,7 +9125,7 @@ impl SessionActionAdmissionGate {
         self.pending_generation_checks.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn advance_generation(&self) {
+    pub fn advance_generation(&self) {
         self.origin_source.advance();
     }
 }
@@ -9310,11 +9310,11 @@ impl ExtensionAiCompletionHostState {
 /// candidate runtime owns a private target until its startup succeeds.
 /// Reading this handle never acquires the outer AgentSession lock held during a turn.
 #[derive(Clone)]
-pub(crate) struct ExtensionModelCatalog {
+pub struct ExtensionModelCatalog {
     state: Arc<StdMutex<Arc<StdMutex<ExtensionAiCompletionHostState>>>>,
 }
 
-pub(crate) struct ExtensionModelCatalogSnapshot {
+pub struct ExtensionModelCatalogSnapshot {
     registry: Option<Arc<ModelRegistry>>,
     active_provider: Arc<dyn Provider>,
     extension_revision: Option<u64>,
@@ -9369,7 +9369,7 @@ impl ExtensionModelCatalog {
             .displayed_current_entry(&state.provider))
     }
 
-    pub(crate) fn snapshot(&self) -> Result<ExtensionModelCatalogSnapshot> {
+    pub fn snapshot(&self) -> Result<ExtensionModelCatalogSnapshot> {
         // Release the publication lock before consulting the runtime catalog.
         // Runtime refresh and host-state writers only acquire the inner lock.
         let state = {
@@ -9394,17 +9394,13 @@ impl ExtensionModelCatalog {
 }
 
 impl ExtensionModelCatalogSnapshot {
-    pub(crate) fn find(&self, provider: &str, model_id: &str) -> Option<ModelEntry> {
+    pub fn find(&self, provider: &str, model_id: &str) -> Option<ModelEntry> {
         self.registry
             .as_ref()
             .and_then(|registry| registry.find(provider, model_id))
     }
 
-    pub(crate) fn resolve_selection(
-        &self,
-        provider: &str,
-        model_id: &str,
-    ) -> Result<(String, String)> {
+    pub fn resolve_selection(&self, provider: &str, model_id: &str) -> Result<(String, String)> {
         let provider = provider.trim();
         let model_id = model_id.trim();
         if provider.is_empty() || model_id.is_empty() {
@@ -9438,7 +9434,7 @@ impl ExtensionModelCatalogSnapshot {
         )))
     }
 
-    pub(crate) fn select_resolved(
+    pub fn select_resolved(
         &self,
         session: &mut Session,
         mut provider: String,
@@ -25033,7 +25029,7 @@ impl Drop for TurnPersistenceGuard<'_> {
     }
 }
 
-pub(crate) async fn flush_turn_autosave(
+pub async fn flush_turn_autosave(
     session: &mut Session,
     admission: &ProviderAdmissionGate,
     trigger: AutosaveFlushTrigger,
@@ -25138,7 +25134,7 @@ fn finish_turn_persistence<T>(
 /// interruption guard and returned-error fence as an AgentSession turn.
 /// Extension callbacks cannot acquire the Agent while owning Session-action
 /// authority, so they carry the shared admission gate to this boundary.
-pub(crate) async fn persist_session_mutations(
+pub async fn persist_session_mutations(
     session: &mut Session,
     admission: &ProviderAdmissionGate,
     trigger: AutosaveFlushTrigger,
@@ -25767,7 +25763,7 @@ impl AgentSession {
         Ok(self.extension_model_catalog().snapshot()?.registry)
     }
 
-    pub(crate) fn extension_model_catalog(&self) -> ExtensionModelCatalog {
+    pub fn extension_model_catalog(&self) -> ExtensionModelCatalog {
         self.extension_model_catalog.clone()
     }
 
@@ -26007,15 +26003,15 @@ impl AgentSession {
         self.compaction_settings.enabled = enabled;
     }
 
-    pub(crate) fn provider_admission_gate(&self) -> ProviderAdmissionGate {
+    pub fn provider_admission_gate(&self) -> ProviderAdmissionGate {
         self.provider_admission.clone()
     }
 
-    pub(crate) fn session_action_admission_gate(&self) -> SessionActionAdmissionGate {
+    pub fn session_action_admission_gate(&self) -> SessionActionAdmissionGate {
         self.session_action_admission.clone()
     }
 
-    pub(crate) fn ensure_provider_reentry_allowed(&self) -> Result<()> {
+    pub fn ensure_provider_reentry_allowed(&self) -> Result<()> {
         self.provider_admission.ensure_allowed()
     }
 
@@ -26755,7 +26751,7 @@ impl AgentSession {
     }
 
     /// Keep an admitted reasoning change bound to the Session that requested it.
-    pub(crate) async fn set_thinking_level_from_origin(
+    pub async fn set_thinking_level_from_origin(
         &mut self,
         level: crate::model::ThinkingLevel,
         origin: &SessionActionOrigin,
@@ -26869,7 +26865,7 @@ impl AgentSession {
             .and_then(|registry| registry.find(provider_id, model_id)))
     }
 
-    pub(crate) fn clamp_thinking_level_for_model(
+    pub fn clamp_thinking_level_for_model(
         &self,
         provider_id: &str,
         model_id: &str,
@@ -26890,7 +26886,7 @@ impl AgentSession {
             .or_else(|| normalize_api_key_opt(entry.api_key.clone())))
     }
 
-    pub(crate) fn ensure_manual_model_credentials(
+    pub fn ensure_manual_model_credentials(
         &self,
         requested: &ModelEntry,
     ) -> std::result::Result<(), String> {
@@ -26960,7 +26956,7 @@ impl AgentSession {
         })
     }
 
-    pub(crate) async fn sync_runtime_selection_from_session_header(&mut self) -> Result<()> {
+    pub async fn sync_runtime_selection_from_session_header(&mut self) -> Result<()> {
         self.sync_runtime_selection_from_session_header_with_abort(None)
             .await
     }
@@ -27111,7 +27107,7 @@ impl AgentSession {
         self.save_enabled
     }
 
-    pub(crate) fn invalidate_background_compaction(&mut self) {
+    pub fn invalidate_background_compaction(&mut self) {
         self.compaction_worker.invalidate_for_context_switch();
         self.extensions_is_compacting
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -28164,7 +28160,7 @@ impl AgentSession {
     /// Persist a private session candidate before installing its live context.
     /// The caller must hold provider transition authority, Session-action
     /// authority, and the live Session lock in that order.
-    pub(crate) async fn install_context_candidate(
+    pub async fn install_context_candidate(
         &mut self,
         live: &mut Session,
         mut candidate: Session,
@@ -28504,7 +28500,7 @@ impl AgentSession {
             .await
     }
 
-    pub(crate) fn has_pending_extension_idle_actions(&self) -> bool {
+    pub fn has_pending_extension_idle_actions(&self) -> bool {
         self.extensions_pending_idle_actions
             .lock()
             .map_or(true, |actions| !actions.is_empty())
@@ -31371,7 +31367,7 @@ impl AgentSession {
         Some(prompt)
     }
 
-    pub(crate) fn validate_user_content_blocks(blocks: &[ContentBlock]) -> Result<()> {
+    pub fn validate_user_content_blocks(blocks: &[ContentBlock]) -> Result<()> {
         if blocks.is_empty() {
             return Err(Error::validation(
                 "PI_INPUT_CONTENT: a structured prompt must contain at least one content block",

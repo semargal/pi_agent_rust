@@ -4923,6 +4923,88 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi_cli"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "asupersync",
+ "async-trait",
+ "base64 0.23.1",
+ "charmed-bubbles",
+ "charmed-bubbletea",
+ "charmed-glamour",
+ "chrono",
+ "clap",
+ "criterion",
+ "crossterm",
+ "ctrlc",
+ "dirs",
+ "enable-ansi-support",
+ "filetime",
+ "fs4",
+ "ftui",
+ "futures",
+ "insta",
+ "jsonschema",
+ "memchr",
+ "pi_agent_rust",
+ "pi_ui",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-hook 0.4.6",
+ "sysinfo 0.40.4",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "pi_ui"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "asupersync",
+ "async-trait",
+ "base64 0.23.1",
+ "charmed-bubbles",
+ "charmed-bubbletea",
+ "charmed-glamour",
+ "chrono",
+ "clap",
+ "clipboard-win",
+ "crossterm",
+ "dirs",
+ "ftui",
+ "ftui-extras",
+ "futures",
+ "glob",
+ "image",
+ "jsonschema",
+ "memchr",
+ "pi_agent_rust",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-hook 0.4.6",
+ "similar 3.2.1",
+ "sysinfo 0.40.4",
+ "tempfile",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+ "winapi-util",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

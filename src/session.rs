@@ -4,8 +4,8 @@
 //! branching and history navigation.
 
 pub(crate) mod attachments;
-#[cfg(test)]
-pub(crate) mod fork_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fork_tests;
 
 use crate::agent_cx::AgentCx;
 use crate::cli::Cli;
@@ -360,7 +360,7 @@ pub(crate) fn session_path_try_exists(path: &Path) -> std::io::Result<bool> {
 
 /// Probe the directory entry itself, including a dangling symlink, while still
 /// enforcing lexical and resolved-target ancestor checks for valid symlinks.
-pub(crate) fn session_path_entry_exists(path: &Path) -> std::io::Result<bool> {
+pub fn session_path_entry_exists(path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     ensure_session_ancestors_searchable(path)?;
 
@@ -4751,7 +4751,7 @@ impl Session {
     /// An exact saved file accepted by this session, suitable for a terminal
     /// resume command. Reserved filenames and failed/replaced sources are not
     /// persistence receipts. This lookup performs no filesystem I/O.
-    pub(crate) fn persisted_resume_path(&self) -> Option<&Path> {
+    pub fn persisted_resume_path(&self) -> Option<&Path> {
         let path = self.persisted_path.as_deref()?;
         let header = self.persisted_header.as_ref()?;
         (self.path.as_deref() == Some(path)
@@ -5839,7 +5839,7 @@ impl Session {
     /// Partial V2 hydration intentionally loads only a subset of entries for fast
     /// resume. Before any save path that could trigger a full JSONL rewrite, we
     /// must rehydrate all V2 entries to preserve non-active branches.
-    pub(crate) fn ensure_full_v2_hydration_before_save(&mut self) -> Result<()> {
+    pub fn ensure_full_v2_hydration_before_save(&mut self) -> Result<()> {
         self.ensure_full_v2_hydration(true)
     }
 
@@ -6706,7 +6706,7 @@ impl Session {
         self.cached_name.clone()
     }
 
-    pub(crate) fn get_name_ref(&self) -> Option<&str> {
+    pub fn get_name_ref(&self) -> Option<&str> {
         self.cached_name.as_deref()
     }
 
@@ -6883,7 +6883,7 @@ impl Session {
     /// Record an explicit selection using an already resolved provider identity.
     /// A session has no catalog, so it cannot decide whether different provider
     /// names denote a built-in alias or independently configured destinations.
-    pub(crate) fn select_model(&mut self, provider: String, model_id: String) {
+    pub fn select_model(&mut self, provider: String, model_id: String) {
         let (stored_provider, stored_model_id, changed) = match current_path_model_pair(self) {
             Some((current_provider, current_model_id))
                 if current_provider.trim().eq_ignore_ascii_case(&provider)
@@ -7537,8 +7537,8 @@ impl Session {
     /// timestamp-less rows read the clock on every rebuild, so only the
     /// timestamps this projection synthesizes are dropped from both sides;
     /// authored timestamps and every other field must still agree.
-    #[cfg(test)]
-    pub(crate) fn current_path_comparison_values(&self, live: &[Message]) -> (Value, Value) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn current_path_comparison_values(&self, live: &[Message]) -> (Value, Value) {
         let projected = self.to_messages_for_current_path_with_timestamp_provenance();
         let mut live = serde_json::to_value(live).expect("serialize live context");
         let mut durable = Value::Array(
@@ -8696,7 +8696,7 @@ const BRANCH_SUMMARY_PREFIX: &str =
     "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
 const BRANCH_SUMMARY_SUFFIX: &str = "</summary>";
 
-pub(crate) fn bash_execution_to_text(
+pub fn bash_execution_to_text(
     command: &str,
     output: &str,
     exit_code: i32,

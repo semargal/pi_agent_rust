@@ -4053,7 +4053,7 @@ impl ExtensionManager {
     }
 
     #[allow(clippy::significant_drop_tightening)]
-    pub(crate) fn set_session_action_origin_source(&self, source: SessionActionOriginSource) {
+    pub fn set_session_action_origin_source(&self, source: SessionActionOriginSource) {
         let mut guard = self
             .inner
             .lock()
@@ -4198,7 +4198,7 @@ impl ExtensionManager {
 
     /// Resolve the command as registered. The JavaScript handler map uses
     /// case-sensitive keys, even though interactive lookup accepts folded names.
-    pub(crate) fn resolve_command_name(&self, name: &str) -> Option<String> {
+    pub fn resolve_command_name(&self, name: &str) -> Option<String> {
         let name = js_command_route_name(name);
         let snapshot = self.read_snapshot();
         if name.is_empty() || !snapshot.command_names.contains(&name.to_ascii_lowercase()) {

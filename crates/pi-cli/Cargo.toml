@@ -1,0 +1,323 @@
+# The `pi` program: it builds the parts and connects them. The source is
+# ../../src/main.rs, so upstream changes keep applying to the same path.
+[package]
+name = "pi_cli"
+version = "0.9.0" # The same as pi_agent_rust.
+edition = "2024"
+rust-version = "1.97"
+description = "The pi program of pi_agent_rust"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/pi_agent_rust"
+publish = false
+# The targets are listed below; tests/, src/ and the others are links to the
+# folders of the repository, so tests find their files.
+autolib = false
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[[bin]]
+name = "pi"
+path = "../../src/main.rs"
+required-features = ["tui"]
+
+[[test]]
+name = "btw_tan"
+path = "tests/btw_tan.rs"
+
+[[test]]
+name = "capability_prompt"
+path = "tests/capability_prompt.rs"
+
+[[test]]
+name = "chrome_tui_integration"
+path = "tests/chrome_tui_integration.rs"
+
+[[test]]
+name = "doctor_broker_native"
+path = "tests/doctor_broker_native.rs"
+
+[[test]]
+name = "doctor_swarm_temp_dir_json"
+path = "tests/doctor_swarm_temp_dir_json.rs"
+
+[[test]]
+name = "dropin_extension_ui_differential"
+path = "tests/dropin_extension_ui_differential.rs"
+
+[[test]]
+name = "dropin_rpc_differential"
+path = "tests/dropin_rpc_differential.rs"
+
+[[test]]
+name = "dropin_slash_differential"
+path = "tests/dropin_slash_differential.rs"
+
+[[test]]
+name = "e2e_advisor"
+path = "tests/e2e_advisor.rs"
+
+[[test]]
+name = "e2e_cli"
+path = "tests/e2e_cli.rs"
+
+[[test]]
+name = "e2e_failover"
+path = "tests/e2e_failover.rs"
+
+[[test]]
+name = "e2e_ftui"
+path = "tests/e2e_ftui.rs"
+
+[[test]]
+name = "e2e_golden_corpus"
+path = "tests/e2e_golden_corpus.rs"
+
+[[test]]
+name = "e2e_golden_path"
+path = "tests/e2e_golden_path.rs"
+
+[[test]]
+name = "e2e_high_risk_workflows"
+path = "tests/e2e_high_risk_workflows.rs"
+
+[[test]]
+name = "e2e_plan_mode"
+path = "tests/e2e_plan_mode.rs"
+
+[[test]]
+name = "e2e_provider_failure_injection"
+path = "tests/e2e_provider_failure_injection.rs"
+
+[[test]]
+name = "e2e_resource_load_failure"
+path = "tests/e2e_resource_load_failure.rs"
+
+[[test]]
+name = "e2e_rpc"
+path = "tests/e2e_rpc.rs"
+
+[[test]]
+name = "e2e_session_persistence"
+path = "tests/e2e_session_persistence.rs"
+
+[[test]]
+name = "e2e_subagent_roles"
+path = "tests/e2e_subagent_roles.rs"
+
+[[test]]
+name = "e2e_tui_features"
+path = "tests/e2e_tui_features.rs"
+
+[[test]]
+name = "e2e_tui_perf"
+path = "tests/e2e_tui_perf.rs"
+
+[[test]]
+name = "e2e_tui"
+path = "tests/e2e_tui.rs"
+
+[[test]]
+name = "e2e_url_read"
+path = "tests/e2e_url_read.rs"
+
+[[test]]
+name = "e2e_web_search"
+path = "tests/e2e_web_search.rs"
+
+[[test]]
+name = "e2e_xdev"
+path = "tests/e2e_xdev.rs"
+
+[[test]]
+name = "extension_event_parity"
+path = "tests/extension_event_parity.rs"
+
+[[test]]
+name = "ftui_reasoning_liveness"
+path = "tests/ftui_reasoning_liveness.rs"
+
+[[test]]
+name = "interactive_commands_unit"
+path = "tests/interactive_commands_unit.rs"
+
+[[test]]
+name = "interactive_extension_ui"
+path = "tests/interactive_extension_ui.rs"
+
+[[test]]
+name = "model_selector_cycling"
+path = "tests/model_selector_cycling.rs"
+
+[[test]]
+name = "perf_regression"
+path = "tests/perf_regression.rs"
+
+[[test]]
+name = "review"
+path = "tests/review.rs"
+
+[[test]]
+name = "session_text_recovery"
+path = "tests/session_text_recovery.rs"
+
+[[test]]
+name = "swarm_progress_cli"
+path = "tests/swarm_progress_cli.rs"
+
+[[test]]
+name = "swarm_progress_slo_e2e"
+path = "tests/swarm_progress_slo_e2e.rs"
+
+[[test]]
+name = "swarm_replay_preview_cli"
+path = "tests/swarm_replay_preview_cli.rs"
+
+[[test]]
+name = "tui_snapshot"
+path = "tests/tui_snapshot.rs"
+
+[[test]]
+name = "tui_state"
+path = "tests/tui_state.rs"
+
+[[test]]
+name = "validation_broker_cli"
+path = "tests/validation_broker_cli.rs"
+
+[[test]]
+name = "validation_broker_e2e"
+path = "tests/validation_broker_e2e.rs"
+
+[[test]]
+name = "web_security"
+path = "tests/web_security.rs"
+
+[[example]]
+name = "ftui_preview"
+path = "examples/ftui_preview.rs"
+required-features = ["ftui"]
+
+[[bench]]
+name = "tui_perf"
+path = "benches/tui_perf.rs"
+harness = false
+
+# Versions and features are the ones of ../../Cargo.toml.
+[dependencies]
+pi = { package = "pi_agent_rust", path = "../..", default-features = false }
+pi_ui = { path = "../pi-ui", default-features = false }
+clap = { version = "4.5.60", features = ["derive", "env", "string"] }
+asupersync = { version = "0.6.2", default-features = false, features = ["tls-webpki-roots", "tls-native-roots", "test-internals"] }
+futures = "0.3"
+async-trait = "0.1"
+ctrlc = "3.5.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+anyhow = "1.0.104"
+enable-ansi-support = "0.3"
+dirs = "7"
+tempfile = "3.25.0"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.21.0", features = ["v4"] }
+base64 = "0.23"
+sha2 = "0.11"
+filetime = "0.2.27"
+crossterm = { version = "0.29", optional = true }
+bubbletea = { package = "charmed-bubbletea", version = "=0.2.0", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[dev-dependencies]
+pi = { package = "pi_agent_rust", path = "../..", default-features = false, features = ["test-support"] }
+insta = { version = "1", features = ["filters"] }
+criterion = { version = "0.8.2", features = ["html_reports"] }
+jsonschema = { version = "0.62.0", default-features = false }
+asupersync = { version = "0.6.2", default-features = false, features = ["test-internals"] }
+bubbles = { package = "charmed-bubbles", version = "=0.2.0" }
+ftui = { version = "0.11.0", default-features = false, features = ["runtime", "crossterm"] }
+fs4 = "1.1"
+glamour = { package = "charmed-glamour", version = "0.2.4" }
+memchr = "2.8.0"
+regex = "1.12.3"
+signal-hook = "0.4.4"
+sysinfo = "0.40.4"
+
+[features]
+default = ["sqlite-sessions", "tui", "bpe-tokens", "ftui"]
+full = [
+    "image-resize",
+    "jemalloc",
+    "clipboard",
+    "wasm-host",
+    "sqlite-sessions",
+    "syntax-highlighting",
+    "tui",
+    "url-pdf",
+    "bpe-tokens",
+    "pi_ui/full",
+]
+tui = ["pi/tui", "pi_ui/tui", "dep:crossterm", "dep:bubbletea"]
+ftui = ["tui", "pi/ftui", "pi_ui/ftui"]
+image-resize = ["pi/image-resize", "pi_ui/image-resize"]
+clipboard = ["pi/clipboard", "pi_ui/clipboard"]
+bpe-tokens = ["pi/bpe-tokens", "pi_ui/bpe-tokens"]
+url-pdf = ["pi/url-pdf", "pi_ui/url-pdf"]
+profiler = ["pi/profiler", "pi_ui/profiler"]
+wasm-host = ["pi/wasm-host", "pi_ui/wasm-host"]
+sqlite-sessions = ["pi/sqlite-sessions", "pi_ui/sqlite-sessions"]
+syntax-highlighting = ["pi/syntax-highlighting", "pi_ui/syntax-highlighting"]
+internal-persistence-fault-injection = ["pi/internal-persistence-fault-injection", "pi_ui/internal-persistence-fault-injection"]
+manual-timing-tests = ["pi/manual-timing-tests", "pi_ui/manual-timing-tests"]
+experimental-controllers = ["pi/experimental-controllers", "pi_ui/experimental-controllers"]
+jemalloc = ["pi/jemalloc", "pi_ui/jemalloc"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+
+assert_is_empty = "allow"
+
+suboptimal_flops = "allow"
+
+significant_drop_tightening = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+needless_pass_by_ref_mut = "allow"
+trivially_copy_pass_by_ref = "allow"
+missing_const_for_fn = "allow"
+future_not_send = "allow"
+unnecessary_literal_bound = "allow"
+unnecessary_wraps = "allow"
+too_long_first_doc_paragraph = "allow"
+large_enum_variant = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+struct_field_names = "allow"
+type_complexity = "allow"
+option_option = "allow"
+format_collect = "allow"
+empty_enums = "allow"
+option_if_let_else = "allow"
+default_trait_access = "allow"
+unreadable_literal = "allow"
+items_after_statements = "allow"
+question_mark = "allow"
+or_fun_call = "allow"
+manual_let_else = "allow"
+assigning_clones = "allow"
+useless_let_if_seq = "allow"
+match_wildcard_for_single_variants = "allow"
+needless_collect = "allow"
+field_reassign_with_default = "allow"
+

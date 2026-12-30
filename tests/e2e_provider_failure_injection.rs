@@ -644,9 +644,9 @@ fn http_503_turn_end_emits_structured_provider_error() {
     // that names the provider, the status, and the retry situation.
     #[cfg(feature = "ftui")]
     {
-        let msgs = pi::interactive_ftui::agent_event_to_pi_msgs(&events[agent_end_index]);
+        let msgs = pi_ui::interactive_ftui::agent_event_to_pi_msgs(&events[agent_end_index]);
         let [
-            pi::interactive::PiMsg::AgentDone {
+            pi_ui::interactive::PiMsg::AgentDone {
                 error_message: Some(card),
                 ..
             },

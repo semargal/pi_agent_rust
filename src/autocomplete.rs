@@ -142,7 +142,7 @@ impl AutocompleteProvider {
         self.max_items = max_items.max(1);
     }
 
-    pub(crate) fn refresh_background(&mut self) {
+    pub fn refresh_background(&mut self) {
         let roots = self.workspace.as_ref().map_or_else(
             || vec![self.cwd.clone()],
             |w| w.snapshot_or(&self.cwd).all(),
@@ -208,7 +208,7 @@ impl AutocompleteProvider {
         }
     }
 
-    pub(crate) fn resolve_file_ref(&mut self, candidate: &str) -> Option<String> {
+    pub fn resolve_file_ref(&mut self, candidate: &str) -> Option<String> {
         let normalized = normalize_file_ref_candidate(candidate);
         if normalized.is_empty() {
             return None;
@@ -834,10 +834,10 @@ struct BuiltinSlashCommand {
 
 /// True when `name` is a built-in slash command or one of its aliases,
 /// including the commands only the FrankenTUI routing handles.
-pub(crate) fn is_builtin_command_name(name: &str) -> bool {
+pub fn is_builtin_command_name(name: &str) -> bool {
     builtin_slash_commands().iter().any(|cmd| cmd.name == name)
-        || crate::interactive::UI_ONLY_COMMANDS.contains(&name)
-        || crate::interactive::SlashCommand::parse(&format!("/{name}")).is_some()
+        || crate::slash_commands::UI_ONLY_COMMANDS.contains(&name)
+        || crate::slash_commands::SlashCommand::parse(&format!("/{name}")).is_some()
 }
 
 // A flat static data table of built-in slash commands; not splittable into a
@@ -2431,7 +2431,7 @@ mod tests {
         let mut dead = Vec::new();
         for cmd in builtin_slash_commands() {
             let typed = format!("/{}", cmd.name);
-            if crate::interactive::SlashCommand::parse(&typed).is_none() {
+            if crate::slash_commands::SlashCommand::parse(&typed).is_none() {
                 dead.push(typed);
             }
         }
@@ -2443,7 +2443,7 @@ mod tests {
         // The gap this closes: `/add-dir`, `/remove-dir` and `/crash` all
         // worked and none of them could be completed, so the only way to find
         // them was to read the source or already know they existed.
-        use crate::interactive::SlashCommand;
+        use crate::slash_commands::SlashCommand;
         let offered: std::collections::HashSet<&str> =
             builtin_slash_commands().iter().map(|c| c.name).collect();
         let missing: Vec<&str> = SlashCommand::ALL

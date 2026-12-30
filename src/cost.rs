@@ -1821,7 +1821,7 @@ fn recorded_frontier(
 
 /// A reload of the same saved source can keep its account live. A copied file
 /// with the same header ID is a distinct target and still needs retirement.
-pub(crate) fn same_session_target(source: &Session, target: &Session) -> bool {
+pub fn same_session_target(source: &Session, target: &Session) -> bool {
     if source.header.id != target.header.id {
         return false;
     }

@@ -1219,8 +1219,7 @@ fn paste_image_via_powershell() -> Option<PathBuf> {
 
 /// Pasted images older than this are deleted at the start. A sent image is
 /// also in the session file; the age protects unsent drafts and input history.
-pub(super) const PASTE_MAX_AGE: std::time::Duration =
-    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+pub(super) const PASTE_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(7 * 24);
 
 /// Delete the old pasted images in `dir`: only direct children named
 /// `pi-paste-*.png`, only regular files (a link is never followed), only when
@@ -1239,7 +1238,11 @@ pub(super) fn delete_old_pasted_images(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !(name.starts_with("pi-paste-") && name.ends_with(".png")) {
+        if !(name.starts_with("pi-paste-")
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "png"))
+        {
             continue;
         }
         let path = entry.path();
@@ -1950,7 +1953,7 @@ mod tests {
     fn old_pasted_images_are_deleted() {
         use std::time::{Duration, SystemTime};
 
-        let day = Duration::from_secs(24 * 60 * 60);
+        let day = Duration::from_hours(24);
         let now = SystemTime::now();
         let temp = tempfile::tempdir().expect("temp dir");
         let dir = temp.path().join("pastes");

@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/pi-cli", "crates/pi-ui"]
+default-members = [".", "crates/pi-cli", "crates/pi-ui"]
+resolver = "3"
+
 [package]
 name = "pi_agent_rust"
 version = "0.9.0"
@@ -49,15 +54,8 @@ include = [
 name = "pi"
 path = "src/lib.rs"
 
-[[bin]]
-name = "pi"
-path = "src/main.rs"
-# The `pi` binary is the interactive terminal front-end; it requires the full
-# TUI stack (crossterm + charmed_rust). `tui` is in the default feature set, so
-# `cargo build` still produces `pi` with no extra flags. A `--no-default-features`
-# build correctly skips the binary while the library still compiles for SDK
-# consumers that do not want the terminal stack.
-required-features = ["tui"]
+# The `pi` program is in crates/pi-cli and the terminal front-end in crates/pi-ui.
+# Their sources stay in src/. An edit there does not compile this crate again.
 
 # RETIRABLE internal conformance utility (pending RULE 1 approval). Keeping it
 # behind a non-default feature prevents an ordinary `cargo install
@@ -155,7 +153,7 @@ path = "examples/ext_workloads.rs"
 [[example]]
 name = "ftui_preview"
 path = "examples/ftui_preview.rs"
-required-features = ["ftui"]
+required-features = ["program-tests"]
 
 [[example]]
 name = "pi_debug"
@@ -473,6 +471,7 @@ harness = false
 [[bench]]
 name = "tui_perf"
 harness = false
+required-features = ["program-tests"]
 
 [[bench]]
 name = "search_backends"
@@ -589,11 +588,232 @@ manual-timing-tests = []
 # io_uring lane policy models) that are not wired into the default shipping CLI.
 experimental-controllers = []
 jemalloc = ["dep:tikv-jemallocator"]
+# Test helpers of this crate for the tests of the crates above it. Never in a program.
+test-support = []
+# Marks the targets that crates/pi-cli builds instead.
+program-tests = []
 
 [[test]]
 name = "hostcall_queue_loom"
 path = "tests/hostcall_queue_loom.rs"
 required-features = ["loom-tests"]
+
+# These tests use the terminal front-end or start `pi`, so crates/pi-cli runs them.
+# The feature is never on: it only keeps them out of this package.
+[[test]]
+name = "btw_tan"
+path = "tests/btw_tan.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "capability_prompt"
+path = "tests/capability_prompt.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "chrome_tui_integration"
+path = "tests/chrome_tui_integration.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "doctor_broker_native"
+path = "tests/doctor_broker_native.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "doctor_swarm_temp_dir_json"
+path = "tests/doctor_swarm_temp_dir_json.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "dropin_extension_ui_differential"
+path = "tests/dropin_extension_ui_differential.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "dropin_rpc_differential"
+path = "tests/dropin_rpc_differential.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "dropin_slash_differential"
+path = "tests/dropin_slash_differential.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_advisor"
+path = "tests/e2e_advisor.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_cli"
+path = "tests/e2e_cli.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_failover"
+path = "tests/e2e_failover.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_ftui"
+path = "tests/e2e_ftui.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_golden_corpus"
+path = "tests/e2e_golden_corpus.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_golden_path"
+path = "tests/e2e_golden_path.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_high_risk_workflows"
+path = "tests/e2e_high_risk_workflows.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_plan_mode"
+path = "tests/e2e_plan_mode.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_provider_failure_injection"
+path = "tests/e2e_provider_failure_injection.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_resource_load_failure"
+path = "tests/e2e_resource_load_failure.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_rpc"
+path = "tests/e2e_rpc.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_session_persistence"
+path = "tests/e2e_session_persistence.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_subagent_roles"
+path = "tests/e2e_subagent_roles.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_tui_features"
+path = "tests/e2e_tui_features.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_tui_perf"
+path = "tests/e2e_tui_perf.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_tui"
+path = "tests/e2e_tui.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_url_read"
+path = "tests/e2e_url_read.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_web_search"
+path = "tests/e2e_web_search.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "e2e_xdev"
+path = "tests/e2e_xdev.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "extension_event_parity"
+path = "tests/extension_event_parity.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "ftui_reasoning_liveness"
+path = "tests/ftui_reasoning_liveness.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "interactive_commands_unit"
+path = "tests/interactive_commands_unit.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "interactive_extension_ui"
+path = "tests/interactive_extension_ui.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "model_selector_cycling"
+path = "tests/model_selector_cycling.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "perf_regression"
+path = "tests/perf_regression.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "review"
+path = "tests/review.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "session_text_recovery"
+path = "tests/session_text_recovery.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "swarm_progress_cli"
+path = "tests/swarm_progress_cli.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "swarm_progress_slo_e2e"
+path = "tests/swarm_progress_slo_e2e.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "swarm_replay_preview_cli"
+path = "tests/swarm_replay_preview_cli.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "tui_snapshot"
+path = "tests/tui_snapshot.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "tui_state"
+path = "tests/tui_state.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "validation_broker_cli"
+path = "tests/validation_broker_cli.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "validation_broker_e2e"
+path = "tests/validation_broker_e2e.rs"
+required-features = ["program-tests"]
+
+[[test]]
+name = "web_security"
+path = "tests/web_security.rs"
+required-features = ["program-tests"]
 
 [profile.release]
 opt-level = 3

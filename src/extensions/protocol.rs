@@ -2164,7 +2164,7 @@ impl ExtensionUiRequest {
         self.capability_prompt.is_some()
     }
 
-    pub(crate) fn capability_prompt_identity(&self) -> Option<(&str, &str)> {
+    pub fn capability_prompt_identity(&self) -> Option<(&str, &str)> {
         self.capability_prompt
             .as_ref()
             .map(|metadata| (metadata.extension_id.as_str(), metadata.capability.as_str()))
@@ -2199,7 +2199,7 @@ impl ExtensionUiRequest {
     /// This is idempotent: cloning, queueing, and later consumers can never
     /// restart the request's budget. An `Instant` overflow fails closed by
     /// binding the deadline to `now` instead of silently making it unbounded.
-    pub(crate) fn bind_deadline(&mut self, now: Instant) {
+    pub fn bind_deadline(&mut self, now: Instant) {
         if self.deadline.is_some() {
             return;
         }
@@ -2213,7 +2213,7 @@ impl ExtensionUiRequest {
     }
 
     /// The monotonic deadline shared by manager and local UI consumers.
-    pub(crate) const fn deadline(&self) -> Option<Instant> {
+    pub const fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
@@ -2230,7 +2230,7 @@ impl ExtensionUiRequest {
 
     /// Canonical non-cacheable denial emitted when the authoritative
     /// capability-prompt deadline elapses without a user choice.
-    pub(crate) fn auto_deny_response(&self) -> ExtensionUiResponse {
+    pub fn auto_deny_response(&self) -> ExtensionUiResponse {
         ExtensionUiResponse {
             id: self.id.clone(),
             value: Some(json!({

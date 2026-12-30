@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::config::{ConfiguredServer, McpDiscovery, McpOAuthConfig, Provenance, ResolvedCommand};
 use super::tasks::TaskSupport;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::transport::MCP_PROTOCOL_VERSION;
 use super::transport::{DEFAULT_MCP_TIMEOUT, McpTransport};
 use super::trust::{TrustDecision, TrustStore, TrustWriteGuard};
@@ -29,11 +29,13 @@ mod connection;
 mod live_catalog_tests;
 mod output_schema;
 mod reauth;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use output_schema::McpOutputSchema;
 
-#[cfg(test)]
-type TestTransportFactory = dyn Fn() -> Box<dyn McpTransport> + Send + Sync;
+#[cfg(any(test, feature = "test-support"))]
+pub type TestTransportFactory = dyn Fn() -> Box<dyn McpTransport> + Send + Sync;
 #[cfg(test)]
 type StartupAfterGenerationHook = dyn Fn() + Send + Sync;
 
@@ -254,7 +256,7 @@ struct RestartState {
 }
 
 /// One registered server.
-struct ServerEntry {
+pub struct ServerEntry {
     config: ConfiguredServer,
     connect_lane: Arc<asupersync::sync::Mutex<()>>,
     transport: Mutex<Option<Arc<dyn McpTransport>>>,
@@ -387,7 +389,7 @@ struct McpManagerInner {
     shutting_down: AtomicBool,
     ask: Mutex<Option<crate::ask::AskTool>>,
     warnings: Vec<super::config::ConfigWarning>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     transport_factory: Mutex<Option<Arc<TestTransportFactory>>>,
     #[cfg(test)]
     startup_after_generation_hook: Mutex<Option<Arc<StartupAfterGenerationHook>>>,
@@ -425,7 +427,7 @@ impl McpManager {
                 shutting_down: AtomicBool::new(false),
                 ask: Mutex::new(None),
                 warnings: discovery.warnings,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 transport_factory: Mutex::new(None),
                 #[cfg(test)]
                 startup_after_generation_hook: Mutex::new(None),
@@ -1572,7 +1574,7 @@ impl McpManager {
         let context_updates = Arc::clone(&entry.context_updates);
         let trust_path = self.inner.trust_path.clone();
         let global_dir = self.inner.global_dir.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let factory = Self::lock(&self.inner.transport_factory).clone();
         let abandoned = Arc::new(AtomicBool::new(false));
         let abandoned_worker = Arc::clone(&abandoned);
@@ -1606,7 +1608,7 @@ impl McpManager {
                 Self::lock_trust_for_execution(&config, &cwd, &workspace, &trust_path)?;
             ensure_active()?;
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(factory) = factory {
                 let transport = factory();
                 transport.configure_workspace_root(&workspace)?;
@@ -2594,6 +2596,7 @@ mod tests {
 
     use async_trait::async_trait;
 
+    use super::test_support::{acknowledge_test_stdio_server, trusted_fixture_manager};
     use super::*;
 
     #[test]
@@ -2922,75 +2925,6 @@ mod tests {
         fn diagnostics_tail(&self) -> String {
             String::new()
         }
-    }
-
-    fn injected_transport_command(temp: &tempfile::TempDir) -> String {
-        let command = temp.path().join("injected-mcp-transport");
-        std::fs::write(&command, b"injected transport fixture")
-            .expect("write injected transport fixture");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let mut permissions = std::fs::metadata(&command)
-                .expect("injected transport metadata")
-                .permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(&command, permissions)
-                .expect("make injected transport executable");
-        }
-        command
-            .to_str()
-            .expect("injected transport path must be UTF-8")
-            .to_string()
-    }
-
-    fn acknowledge_test_stdio_server(manager: &McpManager, entry: &Arc<ServerEntry>) {
-        let fingerprint = manager.trust_fingerprint_for(entry);
-        let execution = entry
-            .config
-            .execution_identity(&entry.effective_cwd(&manager.inner.cwd))
-            .expect("resolve injected transport executable")
-            .expect("stdio fixture must have an execution identity");
-        TrustStore::load(&manager.inner.trust_path)
-            .expect("load trust")
-            .acknowledge_execution(&entry.config.name, &fingerprint, "operator", execution)
-            .expect("acknowledge fixture execution");
-    }
-
-    pub(super) fn trusted_fixture_manager(
-        temp: &tempfile::TempDir,
-    ) -> (McpManager, Arc<ServerEntry>) {
-        let cwd = temp.path().join("project");
-        let global = temp.path().join("global");
-        std::fs::create_dir_all(&cwd).expect("project directory");
-        std::fs::create_dir_all(&global).expect("global directory");
-        let config = ConfiguredServer {
-            name: "fixture".to_string(),
-            command: Some(injected_transport_command(temp)),
-            args: Vec::new(),
-            env: Vec::new(),
-            url: None,
-            headers: Vec::new(),
-            oauth: None,
-            transport_hint: Some("stdio".to_string()),
-            enabled: true,
-            cwd: None,
-            timeout_ms: None,
-            provenance: Provenance::ProjectPi,
-            source_file: cwd.join(".pi/mcp.json"),
-        };
-        let manager = McpManager::new(
-            &cwd,
-            &global,
-            McpDiscovery {
-                servers: vec![config],
-                warnings: Vec::new(),
-            },
-        );
-        let entry = manager.entry("fixture").expect("fixture entry");
-        acknowledge_test_stdio_server(&manager, &entry);
-        (manager, entry)
     }
 
     #[test]

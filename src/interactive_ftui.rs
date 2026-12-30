@@ -75,6 +75,8 @@ mod console_input;
 mod goal_control;
 mod helix;
 mod info_commands;
+#[cfg(test)]
+mod mcp_refresh_tests;
 pub mod options;
 mod queued_compaction;
 pub mod session_pins;
@@ -991,7 +993,7 @@ impl Subscription<PiFtuiMsg> for AgentEventSubscription {
 /// Converted from pi's [`Theme`](crate::theme::Theme) hex colors so
 /// `pi --ftui` honors the user's configured theme. Colors that fail to parse
 /// fall back to the built-in palette per-field.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FtuiPalette {
     accent: ftui::PackedRgba,
     muted: ftui::PackedRgba,
@@ -4100,7 +4102,7 @@ impl PiFtuiModel {
         self.drop_suggestion();
         self.input.insert_text(&text);
         if let Some(hx) = self.helix.as_mut() {
-            hx.to_insert();
+            hx.back_to_insert();
         }
         self.detach_edited_history();
         true
@@ -8046,15 +8048,15 @@ impl PiFtuiModel {
     fn set_palette(&mut self, palette: FtuiPalette) {
         self.palette = palette;
         self.markdown_theme = palette.markdown_theme();
-        let editor = std::mem::replace(&mut self.input, TextArea::new());
+        let editor = std::mem::take(&mut self.input);
         self.input = palette.style_editor(editor);
         // The other editors keep their style until they are shown again.
         if let Some(parked) = &mut self.login_draft {
-            let editor = std::mem::replace(&mut parked.input, TextArea::new());
+            let editor = std::mem::take(&mut parked.input);
             parked.input = palette.style_editor(editor);
         }
         if let Some(web) = &mut self.web_remote {
-            let editor = std::mem::replace(&mut web.draft, TextArea::new());
+            let editor = std::mem::take(&mut web.draft);
             web.draft = palette.style_editor(editor);
         }
         self.ext_widgets = self
@@ -8088,6 +8090,7 @@ impl PiFtuiModel {
         }
     }
 
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn write_theme_reports(&mut self, codes: &'static str) {
         #[cfg(test)]
         self.theme_writes.push(codes);
@@ -8532,7 +8535,7 @@ impl PiFtuiModel {
     /// native spans at ingestion so controls never reach the frame or web view.
     fn widget_line(&self, key: &str, line: &str) -> ftui::text::Line<'static> {
         use ftui::render::sanitize::sanitize_sgr_only;
-        use ftui::text::{Line, Span};
+        use ftui::text::Span;
 
         if key != "rpi-usage-board" || !line.contains('\x1b') {
             return self.palette.plain_line(sanitize(line).into_owned());
@@ -9329,7 +9332,7 @@ impl PiFtuiModel {
                         } else {
                             self.submit_input();
                             if let Some(hx) = self.helix.as_mut() {
-                                hx.to_insert();
+                                hx.back_to_insert();
                             }
                             if self.pending_quit {
                                 return Cmd::quit();
@@ -11590,7 +11593,7 @@ impl PiFtuiModel {
                 self.ext_widgets.values().any(|lines| {
                     lines
                         .iter()
-                        .flat_map(|line| line.spans())
+                        .flat_map(ftui::text::Line::spans)
                         .map(|s| s.content.len())
                         .sum::<usize>()
                         > crate::web_remote::bridge::MAX_FRAME_BYTES
@@ -15239,7 +15242,7 @@ pub(crate) async fn run_set_thinking_command(
                 );
                 // A fixed-reasoning model offers no levels to list.
                 if let Some(levels) = levels.as_ref().filter(|levels| !levels.is_empty()) {
-                    text.push_str(&format!("\nAvailable: {}", thinking_levels_label(levels)));
+                    let _ = write!(text, "\nAvailable: {}", thinking_levels_label(levels));
                 }
                 PiMsg::System(text)
             }
@@ -15515,7 +15518,7 @@ fn render_compact_status(
         width.saturating_sub(context_width + 3)
     };
     let shown_model = if model_width > 0 {
-        truncate_with_ellipsis(&model_and_effort, model_width, "…").to_owned()
+        truncate_with_ellipsis(&model_and_effort, model_width, "…")
     } else {
         String::new()
     };
@@ -18400,7 +18403,7 @@ pub fn run(
         &terminal_failure,
         &turn_abort,
         &turn_control,
-        |app| app.run(),
+        ftui::runtime::AppBuilder::run,
     );
     drop(log_guard);
     // Leave the bar the writer always left behind, not a Helix block.
@@ -19945,8 +19948,10 @@ mod tests {
         let path = text
             .strip_prefix("draft x@")
             .and_then(|rest| rest.strip_suffix(".png "))
-            .map(|stem| format!("{stem}.png"))
-            .unwrap_or_else(|| panic!("unexpected draft: {text:?}"));
+            .map_or_else(
+                || panic!("unexpected draft: {text:?}"),
+                |stem| format!("{stem}.png"),
+            );
         assert!(std::path::Path::new(&path).exists(), "kept for sending");
         std::fs::remove_file(path).expect("clean up");
     }
@@ -23397,7 +23402,7 @@ mod tests {
         assert_eq!(picker.values[0], "Partial reply\nsecond line");
         assert_eq!(picker.values[1], "Earlier reply");
         assert_eq!(model.streaming, "Partial reply\nsecond line");
-        assert!(model.state == AgentUiState::Working);
+        assert_eq!(model.state, AgentUiState::Working);
         assert!(submit_rx.try_recv().is_err());
         assert!(
             turn.control().snapshot().accepting_input,
@@ -43207,7 +43212,7 @@ mod tests {
 
     #[test]
     fn ui_only_commands_own_their_names() {
-        for name in crate::interactive::UI_ONLY_COMMANDS {
+        for name in crate::slash_commands::UI_ONLY_COMMANDS {
             assert!(
                 routes_locally(name),
                 "/{name} is not handled by the routing"
@@ -45232,10 +45237,10 @@ mod tests {
                 press(rig, KeyCode::Up, Modifiers::empty());
             }),
             ("model cycle", |rig| {
-                press(rig, KeyCode::Char('p'), Modifiers::CTRL)
+                press(rig, KeyCode::Char('p'), Modifiers::CTRL);
             }),
             ("shift-tab", |rig| {
-                press(rig, KeyCode::Tab, Modifiers::SHIFT)
+                press(rig, KeyCode::Tab, Modifiers::SHIFT);
             }),
             ("new turn", |rig| agent(rig, PiMsg::AgentStart)),
             ("login", |rig| {
@@ -45276,29 +45281,26 @@ mod tests {
                 !rig.control.is_current(epoch),
                 "{name}: the request is cancelled"
             );
-            assert_eq!(
-                prompt_row(&rig, 40).0.contains("run the tests"),
-                false,
-                "{name}"
-            );
+            assert!(!prompt_row(&rig, 40).0.contains("run the tests"), "{name}");
         }
     }
 
     // 6
     #[test]
     fn a_new_or_other_session_removes_the_suggestion() {
-        for message in [PiMsg::ConversationReset {
-            session_id: "s2".into(),
-            messages: Vec::new(),
-            usage: crate::model::Usage::default(),
-            status: None,
-        }] {
-            let mut rig = suggest_rig();
-            let epoch = show_suggestion(&mut rig, "run the tests");
-            agent(&mut rig, message);
-            assert_eq!(shown(&rig), None);
-            assert!(!rig.control.is_current(epoch));
-        }
+        let mut rig = suggest_rig();
+        let epoch = show_suggestion(&mut rig, "run the tests");
+        agent(
+            &mut rig,
+            PiMsg::ConversationReset {
+                session_id: "s2".into(),
+                messages: Vec::new(),
+                usage: crate::model::Usage::default(),
+                status: None,
+            },
+        );
+        assert_eq!(shown(&rig), None);
+        assert!(!rig.control.is_current(epoch));
         // a reply for a session that is no longer displayed is dropped
         let mut rig = suggest_rig();
         let epoch = ask_for_suggestion(&mut rig);
@@ -45347,7 +45349,7 @@ mod tests {
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
         rig.control.register(epoch, move || {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         rig.sim.model_mut().input.set_text("do the next thing");
         press(&mut rig, KeyCode::Enter, Modifiers::empty());
@@ -45390,7 +45392,7 @@ mod tests {
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
         rig.control.register(old, move || {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         // the driver reports the new model after a switch
         agent(

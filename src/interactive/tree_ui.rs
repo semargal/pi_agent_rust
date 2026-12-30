@@ -220,7 +220,7 @@ impl PiApp {
                             return None;
                         };
 
-                        let old_leaf_id = session_guard.leaf_id.clone();
+                        let old_leaf_id = session_guard.leaf_id().map(str::to_string);
                         let (entries_to_summarize, summary_from_id) = collect_tree_branch_entries(
                             &session_guard,
                             old_leaf_id.as_deref(),
@@ -387,7 +387,7 @@ impl PiApp {
             return false;
         };
         let session_id = session_guard.header.id.clone();
-        let old_leaf_id = session_guard.leaf_id.clone();
+        let old_leaf_id = session_guard.leaf_id().map(str::to_string);
         drop(session_guard);
 
         let pending = PendingTreeNavigation {

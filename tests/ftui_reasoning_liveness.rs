@@ -19,10 +19,10 @@ use ftui::render::grapheme_pool::GraphemePool;
 use ftui::text::{Line, WrapMode};
 use ftui::{Cmd, Event, Frame, KeyCode, KeyEvent, KeyEventKind, Model, Modifiers};
 use pi::agent::AbortHandle;
-use pi::interactive::{ConversationMessage, MessageRole, PiMsg};
-use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg, UiCommand};
 use pi::model::{AssistantMessage, ContentBlock, Message, StopReason, Usage, UserContent};
 use pi::session::{Session, SessionMessage};
+use pi_ui::interactive::{ConversationMessage, MessageRole, PiMsg};
+use pi_ui::interactive_ftui::{PiFtuiModel, PiFtuiMsg, UiCommand};
 
 #[path = "ftui_reasoning_liveness/wire.rs"]
 mod wire;

@@ -834,7 +834,7 @@ fn main_impl() -> Result<()> {
     let Some((mut cli, extension_flags, raw_args)) = parse_cli_from_env()? else {
         return Ok(());
     };
-    pi::interactive::configure_terminal_resume_for_cli(&raw_args);
+    pi_ui::interactive::configure_terminal_resume_for_cli(&raw_args);
 
     validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)?;
     if cli.version {
@@ -2981,7 +2981,7 @@ async fn run(
         let model_catalog =
             pi::app::model_choices_for_workspace(model_registry.get_available(), &config, &cwd)
                 .into_iter()
-                .map(pi::interactive::ModelPickerInfo::from)
+                .map(pi_ui::interactive::ModelPickerInfo::from)
                 .collect::<Vec<_>>();
         let ftui_models = model_catalog.iter().map(|row| row.id.clone()).collect();
         // /resume picker entries: this cwd's saved sessions, newest first
@@ -2989,32 +2989,32 @@ async fn run(
         // empty list — /resume then reports "no saved sessions".
         // Sessions pinned with /pin come first, marked (OMP). /resume
         // re-reads the index itself; this is the initial list.
-        let ftui_sessions = pi::interactive_ftui::session_pins::resume_entries(
+        let ftui_sessions = pi_ui::interactive_ftui::session_pins::resume_entries(
             &cwd,
             options.session_dir.as_deref(),
             &Config::global_dir(),
         );
         // Optional features are offered once, on a fresh interactive start.
-        let first_start = pi::interactive_ftui::options::plan_for_run(
-            &pi::interactive_ftui::options::Known {
+        let first_start = pi_ui::interactive_ftui::options::plan_for_run(
+            &pi_ui::interactive_ftui::options::Known {
                 input_keys_set: config.editor_mode.is_some(),
                 suggestions_set: config.prompt_suggestions.is_some(),
                 claude_set: config.claude_code_provider.is_some() || user_provides_claude,
                 claude_found: pi::claude_code::detect_from_env().found(),
             },
             config.options_offered,
-            &pi::interactive_ftui::options::Run {
+            &pi_ui::interactive_ftui::options::Run {
                 ephemeral: cli.no_session,
                 has_initial_prompt: initial.is_some() || !messages.is_empty(),
             },
         );
-        return pi::interactive_ftui::run(
+        return pi_ui::interactive_ftui::run(
             options,
             &theme,
             cli.inline,
             ftui_models,
             ftui_sessions,
-            pi::interactive_ftui::FtuiSettings {
+            pi_ui::interactive_ftui::FtuiSettings {
                 theme_follows_system: pi::theme::spec_follows_system(config.theme.as_deref()),
                 first_start,
                 web_remote: cli.web_companion.take(),
@@ -3053,7 +3053,7 @@ async fn run(
                 .collect(),
                 initial_content: initial,
                 initial_messages: messages,
-                double_escape_action: pi::interactive_ftui::DoubleEscapeAction::from_setting(
+                double_escape_action: pi_ui::interactive_ftui::DoubleEscapeAction::from_setting(
                     config.double_escape_action.as_deref(),
                 ),
                 // `/tan` (bd-ydz1t.2) resolves its child model exactly as
@@ -3096,10 +3096,10 @@ async fn run(
                     })
                     .collect(),
             },
-            pi::interactive_ftui::AutocompleteLaunch {
+            pi_ui::interactive_ftui::AutocompleteLaunch {
                 catalog: pi::autocomplete::AutocompleteCatalog::from_resources(&resources),
                 resources: Some(resources.clone()),
-                resource_source: Some(pi::interactive_ftui::ResourceSource {
+                resource_source: Some(pi_ui::interactive_ftui::ResourceSource {
                     package_manager: package_manager.clone(),
                     config: config.clone(),
                     cli: resource_cli.clone(),
@@ -8534,13 +8534,13 @@ fn handle_doctor(
 const VERSION_SHA_WIDTH: usize = 9;
 
 fn print_version() -> io::Result<()> {
-    let sha = option_env!("VERGEN_GIT_SHA").unwrap_or("unknown");
+    let sha = pi::platform::BUILD_GIT_SHA.unwrap_or("unknown");
     writeln!(
         io::stdout(),
         "pi {} ({} {})",
-        env!("CARGO_PKG_VERSION"),
+        pi::platform::VERSION,
         &sha[..sha.len().min(VERSION_SHA_WIDTH)],
-        option_env!("VERGEN_BUILD_TIMESTAMP").unwrap_or(""),
+        pi::platform::BUILD_TIMESTAMP.unwrap_or(""),
     )
     .inspect_err(exit_if_stdout_closed)
 }
@@ -8760,7 +8760,7 @@ fn append_file_fingerprint(hasher: &mut Sha256, path: &Path) -> bool {
 
 fn list_models_cache_path(models_path: &Path) -> Option<PathBuf> {
     let mut hasher = Sha256::new();
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(pi::platform::VERSION.as_bytes());
     hasher.update(pi::models::model_catalog_cache_fingerprint().to_le_bytes());
     if !append_file_fingerprint(&mut hasher, &Config::auth_path())
         || !append_file_fingerprint(&mut hasher, models_path)
@@ -12178,18 +12178,18 @@ async fn run_interactive_mode(
             .to_string();
         let expanded_source = resources.expand_typed_input(&initial.keyword_scan_source);
         initial.text = generated_prefix + &expanded_source;
-        pending.push(pi::interactive::PendingInput::ContentWithKeywordSource {
+        pending.push(pi_ui::interactive::PendingInput::ContentWithKeywordSource {
             content: pi::app::build_initial_content(&initial),
             keyword_scan_source: initial.keyword_scan_source,
         });
     }
     for message in messages {
-        pending.push(pi::interactive::PendingInput::Text(message));
+        pending.push(pi_ui::interactive::PendingInput::Text(message));
     }
 
     // Keep the configured AgentSession intact: classic turns need the same
     // durable recovery, provider admission and extension ownership as the SDK.
-    pi::interactive::run_interactive(
+    pi_ui::interactive::run_interactive(
         session,
         config,
         model_entry,

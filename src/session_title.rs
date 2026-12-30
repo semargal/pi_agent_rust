@@ -48,7 +48,7 @@ struct ModelCredentialBinding {
     override_key: Option<String>,
 }
 
-pub(crate) struct PreparedTitle {
+pub struct PreparedTitle {
     system_prompt: String,
     prompt: String,
     privacy: Arc<AuxiliaryPrivacy>,
@@ -64,23 +64,23 @@ struct RefreshTarget {
 }
 
 /// Already screened evidence bound to one durable conversation position.
-pub(crate) struct PreparedTitleRefresh {
+pub struct PreparedTitleRefresh {
     target: RefreshTarget,
     title: PreparedTitle,
     judgment: crate::judgment::PreparedJudgment,
 }
 
 impl PreparedTitleRefresh {
-    pub(crate) fn prompt_id(&self) -> &str {
+    pub fn prompt_id(&self) -> &str {
         &self.target.prompt_id
     }
 }
 
 /// A completed fit assessment, optionally with a replacement title. An absent
 /// title records a successful check so idle ticks and restarts cannot repeat it.
-pub(crate) struct TitleRefreshOutcome {
+pub struct TitleRefreshOutcome {
     target: RefreshTarget,
-    pub(crate) title: Option<String>,
+    pub title: Option<String>,
 }
 
 impl TitleClient {
@@ -123,10 +123,7 @@ impl TitleClient {
         }))
     }
 
-    pub(crate) fn prepare_with_agent(
-        &self,
-        agent: &crate::agent::Agent,
-    ) -> Result<Option<PreparedTitle>> {
+    pub fn prepare_with_agent(&self, agent: &crate::agent::Agent) -> Result<Option<PreparedTitle>> {
         let mut request = self.prepare_projected(agent.messages(), |parts| {
             agent.project_auxiliary_inputs(parts, &self.privacy)
         })?;
@@ -140,7 +137,7 @@ impl TitleClient {
     /// prompts no longer present in the compacted model context. User names and
     /// older records without explicit generated provenance are never eligible.
     #[allow(clippy::too_many_lines)] // One ordered eligibility, privacy and bounded-evidence pass.
-    pub(crate) fn prepare_refresh_with_agent(
+    pub fn prepare_refresh_with_agent(
         &self,
         agent: &crate::agent::Agent,
         session: &Session,
@@ -331,10 +328,7 @@ impl TitleClient {
 
     /// Judge first; a fitting title does not spend a second generation request.
     /// Optional failure yields no title and no durable assessment checkpoint.
-    pub(crate) async fn refresh(
-        &self,
-        request: PreparedTitleRefresh,
-    ) -> Option<TitleRefreshOutcome> {
+    pub async fn refresh(&self, request: PreparedTitleRefresh) -> Option<TitleRefreshOutcome> {
         if !Arc::ptr_eq(&request.title.privacy, &self.privacy) {
             return None;
         }
@@ -430,7 +424,7 @@ impl TitleClient {
         }))
     }
 
-    pub(crate) async fn generate(&self, request: PreparedTitle) -> Option<String> {
+    pub async fn generate(&self, request: PreparedTitle) -> Option<String> {
         self.generate_with_timeout(request, REQUEST_TIMEOUT).await
     }
 
@@ -628,15 +622,15 @@ fn sanitize(raw: &str) -> Option<String> {
 }
 
 /// Dropping the interactive owner drops its in-flight provider future too.
-pub(crate) struct TitleCancellation(AbortHandle);
+pub struct TitleCancellation(AbortHandle);
 
 impl TitleCancellation {
-    pub(crate) fn new() -> (Self, AbortRegistration) {
+    pub fn new() -> (Self, AbortRegistration) {
         let (handle, registration) = AbortHandle::new_pair();
         (Self(handle), registration)
     }
 
-    pub(crate) fn handle(&self) -> AbortHandle {
+    pub fn handle(&self) -> AbortHandle {
         self.0.clone()
     }
 }
@@ -649,7 +643,7 @@ impl Drop for TitleCancellation {
 
 /// Save a private candidate before publishing metadata into the live session.
 /// Shared admission and session locks make a manual name already present win.
-pub(crate) async fn save_if_unnamed(
+pub async fn save_if_unnamed(
     agent_session: &crate::agent::AgentSession,
     owner_session_id: &str,
     title: &str,
@@ -667,7 +661,7 @@ pub(crate) async fn save_if_unnamed(
 
 /// Publish a checked refresh only while its exact saved branch and generated
 /// name still own the session. A user rename to even the same text wins.
-pub(crate) async fn save_refresh_if_current(
+pub async fn save_refresh_if_current(
     agent_session: &crate::agent::AgentSession,
     outcome: &TitleRefreshOutcome,
     cancellation: Option<&AbortHandle>,
@@ -776,7 +770,7 @@ enum TitleResult {
 /// prevents retroactive charges; binding a new empty session arms one attempt.
 #[derive(Default)]
 #[cfg(any(feature = "ftui", test))]
-pub(crate) struct AutoTitleController {
+pub struct AutoTitleController {
     owner_session_id: Option<String>,
     attempted: bool,
     pending: Option<PendingTitle>,
@@ -786,7 +780,7 @@ pub(crate) struct AutoTitleController {
 
 #[cfg(any(feature = "ftui", test))]
 impl AutoTitleController {
-    pub(crate) fn for_session(session: &Session) -> Self {
+    pub fn for_session(session: &Session) -> Self {
         let mut controller = Self::default();
         controller.bind(session);
         controller
@@ -805,12 +799,12 @@ impl AutoTitleController {
         }
     }
 
-    pub(crate) fn cancel_pending(&mut self) {
+    pub fn cancel_pending(&mut self) {
         self.pending = None;
     }
 
     #[allow(clippy::too_many_lines)] // One controller owns cancellation, settlement and admission.
-    pub(crate) async fn tick(
+    pub async fn tick(
         &mut self,
         agent_session: &crate::agent::AgentSession,
         client: Option<&Arc<TitleClient>>,

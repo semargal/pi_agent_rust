@@ -305,7 +305,7 @@ impl MemoryStore {
 
     /// Screen derived project artifacts before shortening or naming them.
     #[must_use]
-    pub(crate) fn screen_text(&self, text: &str) -> String {
+    pub fn screen_text(&self, text: &str) -> String {
         screen_secrets_with_patterns(text, &self.secret_patterns)
     }
 

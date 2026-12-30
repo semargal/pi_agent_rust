@@ -100,7 +100,7 @@ impl TreeSelectorState {
         label: Option<String>,
     ) -> Self {
         let max_visible_lines = (term_height / 2).max(5);
-        let current_leaf_id = session.leaf_id.clone();
+        let current_leaf_id = session.leaf_id().map(str::to_string);
 
         let mut state = Self {
             rows: Vec::new(),

@@ -407,7 +407,7 @@ pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) 
 /// Write the cursor alongside the actual option and return its logical line
 /// for viewports. Question, header and description text may contain numbered
 /// lines of their own.
-pub(crate) fn render_question_card(
+pub fn render_question_card(
     question: &AskQuestion,
     index: usize,
     total: usize,
@@ -665,11 +665,7 @@ impl AskTool {
     /// it after close. If host backpressure rejects the frame, the waiter is
     /// dismissed immediately rather than becoming unreachable. `emit` must be
     /// nonblocking and must not re-enter this `AskTool`.
-    pub(crate) fn try_forward_channel_ui_request(
-        &self,
-        id: &str,
-        emit: impl FnOnce() -> bool,
-    ) -> bool {
+    pub fn try_forward_channel_ui_request(&self, id: &str, emit: impl FnOnce() -> bool) -> bool {
         let failed_sender = {
             let mut pending = self
                 .pending_ui
@@ -703,7 +699,7 @@ impl AskTool {
     /// Whether this exact channel request still owns a reachable reply sender.
     /// UI consumers recheck after queueing so a card dismissed by terminal
     /// close cannot become visible later from a buffered host event.
-    pub(crate) fn channel_ui_request_is_pending(&self, id: &str) -> bool {
+    pub fn channel_ui_request_is_pending(&self, id: &str) -> bool {
         self.channel_ui_open
             .load(std::sync::atomic::Ordering::Acquire)
             && self
@@ -719,8 +715,8 @@ impl AskTool {
     /// receiver is dropped on purpose: dismissing such a card reports expiry,
     /// which is what the direct-injection tests assert. Answer delivery tests
     /// must use a real channel request with its actual question constraints.
-    #[cfg(test)]
-    pub(crate) fn register_channel_ui_request_for_tests(&self, id: &str) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_channel_ui_request_for_tests(&self, id: &str) {
         let (reply_tx, _reply_rx) = asupersync::channel::oneshot::channel();
         self.channel_ui_open
             .store(true, std::sync::atomic::Ordering::Release);

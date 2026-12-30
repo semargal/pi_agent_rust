@@ -44,7 +44,7 @@ mod structured_sqlite;
 pub use client_files::{TextFileClient, TextFileClientScope};
 pub use client_terminals::{TerminalClient, TerminalClientScope, TerminalCommand};
 pub use interim_response::interim_response_text;
-pub(crate) use interim_response::{interim_response_text_from_details, is_interim_response_path};
+pub use interim_response::{interim_response_text_from_details, is_interim_response_path};
 
 /// Run an internal, resource-bounded data query before normal Pi startup.
 /// The worker receives admitted bytes and never loads project configuration,
@@ -3251,7 +3251,7 @@ fn file_exists(path: &Path) -> bool {
 }
 
 /// Resolve a file path for reading, including macOS screenshot name variants.
-pub(crate) fn resolve_read_path(file_path: &str, cwd: &Path) -> PathBuf {
+pub fn resolve_read_path(file_path: &str, cwd: &Path) -> PathBuf {
     let resolved = normalize_dot_segments(&resolve_to_cwd(file_path, cwd));
     let normalized_cwd = normalize_dot_segments(cwd);
     let within_cwd = resolved.starts_with(&normalized_cwd);
@@ -7580,6 +7580,8 @@ fn resource_read_effects(path: &str) -> Option<ToolEffects> {
         return None;
     }
     let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
+    // The known routes stay listed, so a new default does not change them.
+    #[allow(clippy::match_same_arms)]
     let transport = match scheme {
         "http" | "https" => ToolEffects::network(),
         "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
@@ -9695,7 +9697,7 @@ pub(crate) async fn run_bash_command(
 
 /// Per-call cancellation for transports such as RPC. Checking a local probe
 /// avoids cancelling the server's shared context just to stop one command.
-pub(crate) struct BashRunControl<'a> {
+pub struct BashRunControl<'a> {
     pub abort_requested: &'a mut (dyn FnMut() -> bool + Send),
     pub drain_timeout: Duration,
 }
@@ -9764,7 +9766,7 @@ pub(crate) async fn run_bash_command_with_control(
 
 /// Run with per-command cancellation and the foreground timeout convention:
 /// `None` keeps the default, `Some(0)` is unlimited, and other values are seconds.
-pub(crate) async fn run_bash_command_with_control_timeout(
+pub async fn run_bash_command_with_control_timeout(
     cwd: &Path,
     shell_path: Option<&str>,
     command_prefix: Option<&str>,
@@ -18576,7 +18578,7 @@ fn emit_bash_update(
     Ok(())
 }
 
-pub(crate) struct ProcessGuard {
+pub struct ProcessGuard {
     child: Option<std::process::Child>,
     cleanup_mode: ProcessCleanupMode,
     shell_process: Option<bash_session::ShellProcessLease>,
@@ -18584,13 +18586,13 @@ pub(crate) struct ProcessGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProcessCleanupMode {
+pub enum ProcessCleanupMode {
     ChildOnly,
     ProcessGroupTree,
 }
 
 impl ProcessGuard {
-    pub(crate) const fn new(child: std::process::Child, cleanup_mode: ProcessCleanupMode) -> Self {
+    pub const fn new(child: std::process::Child, cleanup_mode: ProcessCleanupMode) -> Self {
         Self {
             child: Some(child),
             cleanup_mode,
@@ -18621,7 +18623,7 @@ impl ProcessGuard {
         self.child.as_mut().and_then(|child| child.stderr.take())
     }
 
-    pub(crate) fn try_wait_child(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+    pub fn try_wait_child(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let status = self
             .child
             .as_mut()
@@ -18687,7 +18689,7 @@ impl ProcessGuard {
     /// Stop an owned process tree and reap its root before returning. Blocking
     /// subprocess workers use this path when their terminal result requires an
     /// exit status; async callers can retain the nonblocking `kill` path.
-    pub(crate) fn terminate_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    pub fn terminate_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let reaped = self.try_wait_child()?.is_some();
         if let Some(child) = self.child.as_mut() {
             if reaped {
@@ -18934,7 +18936,7 @@ pub fn guard_unix_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
 
 /// Cross-platform wrapper around [`guard_unix_process_spawn`] for internal
 /// subprocess spawns that do not go through [`spawn_command_with_job_discipline`].
-pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+pub fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
     #[cfg(unix)]
     {
         guard_unix_process_spawn(spawn)
@@ -19043,7 +19045,7 @@ pub(crate) fn open_pty_pair(
 /// must immediately retain its cleanup guard and release the discipline when
 /// the root is reaped. There is deliberately no post-spawn attachment API:
 /// replacing an owned kill-on-close Job can terminate a live child.
-pub(crate) fn spawn_command_with_job_discipline(
+pub fn spawn_command_with_job_discipline(
     command: &mut Command,
 ) -> std::io::Result<std::process::Child> {
     // A child must not inherit the authority to replace Pi's terminal resume
@@ -19065,7 +19067,7 @@ pub(crate) fn spawn_command_with_job_discipline(
 
 /// Terminate descendants still covered by an already-reaped root's platform
 /// discipline without walking a potentially recycled root PID.
-pub(crate) fn terminate_reaped_child_discipline(pid: u32) {
+pub fn terminate_reaped_child_discipline(pid: u32) {
     #[cfg(windows)]
     {
         let _ = win_job::terminate(pid);
@@ -19579,9 +19581,9 @@ impl ProcessTreeCleanup {
             .collect();
         let mut visited = std::collections::HashSet::new();
         for &(root, start_ticks) in roots {
-            if !snapshot
+            if snapshot
                 .get(&root)
-                .is_some_and(|process| process.start_ticks == start_ticks)
+                .is_none_or(|process| process.start_ticks != start_ticks)
             {
                 continue;
             }
@@ -19591,8 +19593,8 @@ impl ProcessTreeCleanup {
                     continue;
                 }
                 if let Some((parent_pid, parent_ticks)) = parent
-                    && !linux_process_observation(parent_pid)
-                        .is_some_and(|process| process.start_ticks == parent_ticks)
+                    && linux_process_observation(parent_pid)
+                        .is_none_or(|process| process.start_ticks != parent_ticks)
                 {
                     continue;
                 }
@@ -19766,7 +19768,7 @@ fn parse_linux_process_observation(stat: &[u8]) -> Option<LinuxProcessObservatio
     // whitespace, ')' and non-UTF-8 bytes; numeric fields follow its last ')'.
     let fields_start = stat.iter().rposition(|byte| *byte == b')')? + 1;
     let mut fields = stat[fields_start..]
-        .split(|byte| byte.is_ascii_whitespace())
+        .split(u8::is_ascii_whitespace)
         .filter(|field| !field.is_empty());
     let state = *fields.next()?.first()?;
     let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
@@ -20020,7 +20022,7 @@ struct WindowsShareJobSpec {
 }
 
 /// Keeps the private launch directory alive until a gated `/share` child exits.
-pub(crate) struct JobGatedChildLaunch {
+pub struct JobGatedChildLaunch {
     #[cfg(windows)]
     gate_path: PathBuf,
     #[cfg(windows)]
@@ -20036,7 +20038,7 @@ impl JobGatedChildLaunch {
         clippy::unused_self,
         clippy::missing_const_for_fn
     )]
-    pub(crate) fn release(&self) -> std::io::Result<()> {
+    pub fn release(&self) -> std::io::Result<()> {
         #[cfg(windows)]
         {
             std::fs::OpenOptions::new()
@@ -20055,7 +20057,7 @@ impl JobGatedChildLaunch {
 /// in-process operations. Spawn that wrapper with atomic Job membership,
 /// retain its owner and check cancellation before opening the gate. The real
 /// target then inherits the same kill-on-close discipline as the wrapper.
-pub(crate) fn command_with_job_gate_in_dir(
+pub fn command_with_job_gate_in_dir(
     program: impl AsRef<OsStr>,
     args: &[OsString],
     cwd: &Path,
@@ -20268,7 +20270,7 @@ fn resolve_executable_for_shell_trampoline(
     not(unix),
     allow(clippy::needless_pass_by_ref_mut, clippy::missing_const_for_fn)
 )]
-pub(crate) fn isolate_command_process_group(command: &mut Command) {
+pub fn isolate_command_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

@@ -3035,7 +3035,7 @@ pub(crate) fn prepare_overflow_compaction_for_model(
 /// own, not whether a user may. Like overflow recovery, the latest authored
 /// turn is never summarized. Too little history, or nothing new since the
 /// last compaction, is a no-op.
-pub(crate) fn prepare_manual_compaction(
+pub fn prepare_manual_compaction(
     path_entries: &[SessionEntry],
     mut settings: ResolvedCompactionSettings,
 ) -> Option<CompactionPreparation> {

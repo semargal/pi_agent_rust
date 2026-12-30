@@ -280,7 +280,7 @@ impl AgentSessionHandle {
     /// Once handed off, even an input-hook refusal may have side effects and
     /// must not become permission to replay the input. Recovery attempts never
     /// invoke this callback again.
-    pub(crate) async fn run_recoverable_turn_with_handoff(
+    pub async fn run_recoverable_turn_with_handoff(
         &mut self,
         input: Option<UserContent>,
         abort_signal: AbortSignal,

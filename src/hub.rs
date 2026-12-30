@@ -2625,8 +2625,8 @@ fn run_startup_test_hook(name: &str, stage: StartupTestStage) {
 
 /// Tests share the process-global registry; serialize them. Poison from a
 /// failed peer is tolerated (the lock only serializes).
-#[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

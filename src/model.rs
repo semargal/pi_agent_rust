@@ -113,7 +113,7 @@ pub struct AssistantMessage {
 /// Text borrows only its newly visible suffix. Media is a whole block emitted
 /// once; surfaces apply their existing media rendering and disclosure policy.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AssistantContentDelta<'a> {
+pub enum AssistantContentDelta<'a> {
     Text(&'a str),
     Thinking(&'a str),
     Media(&'a ContentBlock),
@@ -139,13 +139,13 @@ const ASSISTANT_CONTENT_REVISED: &str =
 /// update to copy the entire partial. Signatures, tool arguments and redacted
 /// reasoning are never display content and are not retained here.
 #[derive(Debug, Default)]
-pub(crate) struct AssistantContentCursor {
+pub struct AssistantContentCursor {
     blocks: Vec<DisplayedAssistantBlock>,
     failed: bool,
 }
 
 impl AssistantContentCursor {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.blocks.clear();
         self.failed = false;
     }
@@ -155,7 +155,7 @@ impl AssistantContentCursor {
     /// Repeated snapshots produce no updates. A rewrite cannot be represented
     /// as an append: reject the entire batch and fence later snapshots until
     /// the caller resets at the next message boundary.
-    pub(crate) fn project<'a>(
+    pub fn project<'a>(
         &mut self,
         message: &'a AssistantMessage,
     ) -> Result<Vec<AssistantContentDelta<'a>>, &'static str> {
@@ -178,7 +178,7 @@ impl AssistantContentCursor {
     /// This exception only reconciles presentation; it grants no permission to
     /// execute tools. A non-monotonic tool terminal contributes no further
     /// chunks, including any unstreamed prose in that rewritten snapshot.
-    pub(crate) fn project_terminal<'a>(
+    pub fn project_terminal<'a>(
         &mut self,
         message: &'a AssistantMessage,
     ) -> Result<Vec<AssistantContentDelta<'a>>, &'static str> {
@@ -971,7 +971,7 @@ pub enum AssistantMessageEvent {
 impl AssistantMessageEvent {
     /// Authoritative assistant state carried by this event.
     #[must_use]
-    pub(crate) fn message(&self) -> &AssistantMessage {
+    pub fn message(&self) -> &AssistantMessage {
         match self {
             Self::Start { partial }
             | Self::TextStart { partial, .. }

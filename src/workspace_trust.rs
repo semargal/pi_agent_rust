@@ -573,12 +573,12 @@ impl WorkspaceTrustGuard {
     }
 
     #[must_use]
-    pub(crate) fn global_dir(&self) -> &Path {
+    pub fn global_dir(&self) -> &Path {
         &self.global_dir
     }
 
     #[must_use]
-    pub(crate) fn config_override(&self) -> Option<&Path> {
+    pub fn config_override(&self) -> Option<&Path> {
         self.config_override.as_deref()
     }
 

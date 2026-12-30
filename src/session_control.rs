@@ -73,7 +73,7 @@ impl PendingInput {
     /// `restore_pending` still revalidates and charges the full payload if a
     /// caller subsequently tries to enqueue it, including all queue limits.
     #[cfg(feature = "ftui")]
-    pub(crate) fn prepared_initial(content: UserContent, text: String) -> Self {
+    pub fn prepared_initial(content: UserContent, text: String) -> Self {
         Self {
             id: InputId(uuid::Uuid::new_v4()),
             kind: InputKind::FollowUp,
@@ -250,7 +250,7 @@ impl SessionControlHandle {
     /// Native input hooks own the initial payload after this boundary, even
     /// if they reject it before a provider call. This is not a persistence or
     /// provider acknowledgement and does not count queued mailbox inputs.
-    pub(crate) fn initial_input_handed_off(&self) -> bool {
+    pub fn initial_input_handed_off(&self) -> bool {
         lock(&self.run.data).initial_input_handed_off
     }
 
@@ -324,7 +324,7 @@ impl SessionControlHandle {
     /// Refuse the current host operation without losing its restoration
     /// boundary or held input. Used when the owning session/branch changed.
     /// A later, explicitly inserted barrier starts with its own admission.
-    pub(crate) fn invalidate_yield_barrier(&self) {
+    pub fn invalidate_yield_barrier(&self) {
         if let Some(barrier) = &mut lock(&self.run.data).yield_barrier {
             barrier.refused = true;
         }
@@ -410,7 +410,7 @@ impl SessionControlHandle {
     /// Returns false, and aborts nothing, when no input waits, a yield barrier
     /// owns it, or the turn no longer accepts input. The host runs the input.
     #[cfg(feature = "ftui")]
-    pub(crate) fn abort_and_continue(&self) -> bool {
+    pub fn abort_and_continue(&self) -> bool {
         {
             let mut data = lock(&self.run.data);
             if !data.accepting_input || data.pending.is_empty() || data.yield_barrier.is_some() {
@@ -426,7 +426,7 @@ impl SessionControlHandle {
 
     /// Whether the host must run the waiting input after this aborted turn.
     #[cfg(feature = "ftui")]
-    pub(crate) fn continues_after_abort(&self) -> bool {
+    pub fn continues_after_abort(&self) -> bool {
         lock(&self.run.data).continue_after_abort
     }
 
@@ -617,7 +617,7 @@ impl AgentSessionHandle {
         self.prompt_controlled_input(UserContent::Blocks(content), on_event)
     }
 
-    pub(crate) fn prompt_controlled_input(
+    pub fn prompt_controlled_input(
         &mut self,
         content: UserContent,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
@@ -628,7 +628,7 @@ impl AgentSessionHandle {
     /// Preserve authored provenance with the prepared payload until the SDK
     /// actually hands it to native hooks. Failed or dropped startup cannot
     /// leak this one-shot override into an unrelated subsequent prompt.
-    pub(crate) fn prompt_controlled_authored_input(
+    pub fn prompt_controlled_authored_input(
         &mut self,
         content: UserContent,
         authored_source: String,

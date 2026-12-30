@@ -650,14 +650,14 @@ impl ResourceLoader {
     }
 
     /// Test-only: inject a prompt template directly, bypassing disk loading.
-    #[cfg(test)]
-    pub(crate) fn push_prompt_for_tests(&mut self, template: PromptTemplate) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn push_prompt_for_tests(&mut self, template: PromptTemplate) {
         self.prompts.push(template);
     }
 
     /// Test-only: inject a skill directly, bypassing disk loading.
-    #[cfg(test)]
-    pub(crate) fn push_skill_for_tests(&mut self, skill: Skill) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn push_skill_for_tests(&mut self, skill: Skill) {
         self.skills.push(skill);
     }
 

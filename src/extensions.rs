@@ -998,7 +998,7 @@ pub struct ExtensionUiResponse {
 /// both be at generation zero, so a bare integer cannot authenticate the
 /// Session that created an asynchronous extension task.
 #[derive(Clone, Debug)]
-pub(crate) struct SessionActionOriginSource(Arc<AtomicU64>);
+pub struct SessionActionOriginSource(Arc<AtomicU64>);
 
 impl Default for SessionActionOriginSource {
     fn default() -> Self {
@@ -1018,7 +1018,7 @@ impl SessionActionOriginSource {
         self.0.load(StdOrdering::SeqCst)
     }
 
-    pub(crate) fn accepts(&self, origin: &SessionActionOrigin) -> bool {
+    pub fn accepts(&self, origin: &SessionActionOrigin) -> bool {
         Arc::ptr_eq(&self.0, &origin.source.0) && self.generation() == origin.generation
     }
 
@@ -10202,7 +10202,7 @@ pub const EXTENSION_SHORTCUT_BUDGET_MS: u64 = 30_000;
 /// Operator-invoked extension handlers share session context, cancellation,
 /// native hostcall settlement and generated-turn ownership.
 #[derive(Debug, Clone)]
-pub(crate) enum ExtensionInteraction {
+pub enum ExtensionInteraction {
     Command {
         name: String,
         args: String,
@@ -13753,16 +13753,15 @@ impl JsExtensionRuntimeHandle {
     pub async fn shutdown(&self, budget: Duration) -> bool {
         self.request_shutdown();
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-        match timeout(wall_now(), budget, self.exit_signal.wait()).await {
-            Ok(confirmed) => confirmed,
-            Err(_) => {
-                tracing::warn!(
-                    event = "extension_runtime.shutdown_timeout",
-                    budget_ms,
-                    "JS extension runtime did not exit within cleanup budget"
-                );
-                false
-            }
+        if let Ok(confirmed) = timeout(wall_now(), budget, self.exit_signal.wait()).await {
+            confirmed
+        } else {
+            tracing::warn!(
+                event = "extension_runtime.shutdown_timeout",
+                budget_ms,
+                "JS extension runtime did not exit within cleanup budget"
+            );
+            false
         }
     }
 
@@ -16038,6 +16037,8 @@ async fn build_js_runtime_shards(
     let application_namespaces = collect_js_application_storage_namespaces(&grouped_specs);
 
     let mut prepared = Vec::with_capacity(shard_count);
+    // Guards: they finish the capture when they drop.
+    #[allow(clippy::collection_is_never_read)]
     let mut resolution_captures = Vec::with_capacity(shard_count);
     let mut application_roots_by_id = Vec::with_capacity(shard_count);
     let mut configuration_files_by_id = Vec::with_capacity(shard_count);
@@ -26239,7 +26240,7 @@ impl std::fmt::Debug for ExtensionRegion {
                 "shutdown_clean",
                 &self.shutdown_clean.load(StdOrdering::Relaxed),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -202,7 +202,7 @@ impl Drop for Job {
 
 /// Resources owned by one QuickJS realm, also bounded across the process.
 #[derive(Default)]
-pub(crate) struct AsyncCryptoRuntime {
+pub struct AsyncCryptoRuntime {
     retired: bool,
     next_id: u64,
     counts: Arc<RuntimeCounts>,
@@ -393,7 +393,7 @@ fn js_error(message: &'static str) -> rquickjs::Error {
 }
 
 /// Install request bridges for one realm. No QuickJS values cross worker threads.
-pub(crate) fn register_async_crypto_hostcalls(
+pub fn register_async_crypto_hostcalls(
     global: &rquickjs::Object<'_>,
     state: Rc<RefCell<AsyncCryptoRuntime>>,
 ) -> rquickjs::Result<()> {
