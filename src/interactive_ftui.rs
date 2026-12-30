@@ -2905,6 +2905,10 @@ pub struct PiFtuiModel {
     /// semantics as `follow_stream_tail` in the bubbletea stack, but derived
     /// instead of stored so update() never needs the rendered line count.
     scroll_from_tail: usize,
+    /// Rendered line total that `scroll_from_tail` was measured against. Lines
+    /// added since then are below the reader, so the view stays where it is.
+    /// 0 means: measure against the next frame.
+    scroll_base_lines: std::cell::Cell<usize>,
     /// Total rendered conversation lines from the last frame. Markdown
     /// rendering expands the raw text (blank lines after blocks, fence
     /// chrome), so the raw-line approximation in `conversation_line_count()`
@@ -3454,6 +3458,7 @@ impl PiFtuiModel {
             term_size_known: false,
             rendered_frame_height: std::cell::Cell::new(0),
             scroll_from_tail: 0,
+            scroll_base_lines: std::cell::Cell::new(0),
             rendered_total_lines: std::cell::Cell::new(0),
             transcript_drag: std::cell::RefCell::default(),
             agent_rx: Arc::new(Mutex::new(Some(agent_rx))),
@@ -5051,11 +5056,38 @@ impl PiFtuiModel {
     fn release_prompt_viewport_focus(&mut self) {
         if let Some(focus) = self.prompt_viewport_focus.take() {
             self.scroll_from_tail = focus.from_tail.get();
+            self.scroll_base_lines.set(self.rendered_total_lines.get());
         }
+    }
+
+    /// Lines between the pinned view and the tail for `total` rendered lines.
+    /// Growth counts, so the reader keeps the same rows while text streams in.
+    fn pinned_from_tail(&self, total: usize) -> usize {
+        let base = self.scroll_base_lines.get();
+        if self.scroll_from_tail == 0 || base == 0 || total == 0 {
+            return self.scroll_from_tail;
+        }
+        // Never 0 here: only the reader goes back to following the stream.
+        (self.scroll_from_tail + total).saturating_sub(base).max(1)
+    }
+
+    /// Measure the pinned offset against the last frame before changing it.
+    fn rebase_scroll(&mut self) {
+        let total = self.rendered_total_lines.get();
+        self.scroll_from_tail = self.pinned_from_tail(total);
+        self.scroll_base_lines.set(total);
+    }
+
+    /// The next frame wraps or folds old rows anew, so its extra lines are not
+    /// new text. Keep the distance from the tail instead.
+    fn relayout_scroll(&mut self) {
+        self.rebase_scroll();
+        self.scroll_base_lines.set(0);
     }
 
     fn scroll_up(&mut self, lines: usize) {
         self.release_prompt_viewport_focus();
+        self.rebase_scroll();
         self.scroll_from_tail = self
             .scroll_from_tail
             .saturating_add(lines)
@@ -5064,6 +5096,7 @@ impl PiFtuiModel {
 
     fn scroll_down(&mut self, lines: usize) {
         self.release_prompt_viewport_focus();
+        self.rebase_scroll();
         self.scroll_from_tail = self.scroll_from_tail.saturating_sub(lines);
     }
 
@@ -5825,10 +5858,10 @@ impl PiFtuiModel {
         );
         let text = text.lines().map(sanitize).collect::<Vec<_>>().join("\n");
         let index = ask.card_entry;
-        let from_tail = self
-            .prompt_viewport_focus
-            .as_ref()
-            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
+        let from_tail = self.prompt_viewport_focus.as_ref().map_or_else(
+            || self.pinned_from_tail(self.rendered_total_lines.get()),
+            |focus| focus.from_tail.get(),
+        );
         let revision = self.next_revision();
         if let Some(entry) = self.transcript.get_mut(index) {
             entry.text = text;
@@ -5934,10 +5967,10 @@ impl PiFtuiModel {
         // Release the immutable navigation borrow before bumping the cache
         // revision, which mutates the model.
         let card_entry = nav.card_entry;
-        let from_tail = self
-            .prompt_viewport_focus
-            .as_ref()
-            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
+        let from_tail = self.prompt_viewport_focus.as_ref().map_or_else(
+            || self.pinned_from_tail(self.rendered_total_lines.get()),
+            |focus| focus.from_tail.get(),
+        );
         let revision = self.next_revision();
         if let Some(entry) = self.transcript.get_mut(card_entry) {
             entry.text = text;
@@ -9459,12 +9492,14 @@ impl PiFtuiModel {
                     }
                     Some(AppAction::ExpandTools) => {
                         self.tools_expanded = !self.tools_expanded;
+                        self.relayout_scroll();
                         // Cached card blocks were laid out for the old state.
                         self.render_cache.borrow_mut().clear();
                         return Cmd::none();
                     }
                     Some(AppAction::ToggleThinking) => {
                         self.show_thinking = !self.show_thinking;
+                        self.relayout_scroll();
                         self.render_cache.borrow_mut().clear();
                         return Cmd::none();
                     }
@@ -9596,7 +9631,10 @@ impl PiFtuiModel {
                 // Height-only resizes keep the cache. `conversation_text`
                 // repeats this check against the authoritative frame width,
                 // so a missed resize event cannot leave stale wrapping.
-                if *width != self.term.0 {
+                if *width == self.term.0 {
+                    self.rebase_scroll();
+                } else {
+                    self.relayout_scroll();
                     self.render_cache.borrow_mut().clear();
                 }
                 self.term = (*width, *height);
@@ -11321,8 +11359,8 @@ impl PiFtuiModel {
             0
         } else {
             // Conversation body with tail-follow scroll. `scroll_from_tail
-            // == 0` sticks to the bottom; scrolling up pins an offset
-            // measured from the tail so streaming appends don't yank the view.
+            // == 0` sticks to the bottom; scrolling up pins the rows on screen,
+            // so streaming appends don't move the view.
             let (body_text, focused_row) = self.conversation_text_scoped(regions.body.width, scope);
             let total_lines = body_text.lines().len();
             let visible = usize::from(regions.body.height).max(1);
@@ -11330,7 +11368,10 @@ impl PiFtuiModel {
             // (issue #206); see `rendered_total_lines`.
             self.rendered_total_lines.set(total_lines);
             let max_from_tail = total_lines.saturating_sub(visible);
-            let mut from_tail = self.scroll_from_tail.min(max_from_tail);
+            if self.scroll_base_lines.get() == 0 {
+                self.scroll_base_lines.set(total_lines);
+            }
+            let mut from_tail = self.pinned_from_tail(total_lines).min(max_from_tail);
             if let Some(focus) = &self.prompt_viewport_focus
                 && let Some(row) = focused_row.filter(|row| *row < total_lines)
             {
@@ -24944,6 +24985,48 @@ mod tests {
     /// and made any resize collapse the scroll position. The clamp must
     /// honor the rendered total recorded by the last frame, and a resize
     /// must preserve — not reset — an in-range offset.
+    #[test]
+    fn a_scrolled_view_keeps_its_rows_while_the_answer_streams() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 40,
+            height: 12,
+        });
+        for i in 0..40 {
+            sim.send(PiFtuiMsg::Agent(PiMsg::System(format!("line-{i}"))));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let _ = sim.capture_frame(40, 12);
+        sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
+        let rows = |sim: &mut ProgramSimulator<PiFtuiModel>| -> Vec<String> {
+            buffer_text(sim.capture_frame(40, 12), 40, 12)
+                .lines()
+                .filter(|row| row.contains("line-"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let before = rows(&mut sim);
+        assert!(before.len() > 2, "{before:?}");
+        for i in 0..30 {
+            sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(format!(
+                "answer {i}\n\n"
+            ))));
+            assert_eq!(rows(&mut sim), before, "delta {i} moved the view");
+        }
+        // Scrolling starts from what is on screen, not from an old offset.
+        sim.model_mut().scroll_up(1);
+        let up = rows(&mut sim);
+        assert_eq!(up[1..], before[..before.len() - 1]);
+        sim.model_mut().scroll_down(1);
+        assert_eq!(rows(&mut sim), before);
+        // End follows the stream again.
+        sim.inject_event(key(KeyCode::End, Modifiers::empty()));
+        let shown = buffer_text(sim.capture_frame(40, 12), 40, 12);
+        assert!(shown.contains("answer 29"), "{shown}");
+    }
+
     #[test]
     fn scroll_clamp_honors_rendered_total_and_survives_resize() {
         let (_tx, mut model) = new_model();

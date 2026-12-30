@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **A scrolled view stays in place.**
+  The rows on screen no longer move while an answer streams in. End with an empty editor follows the stream again.
+
 - **The Helix mode shows before the prompt.**
   `INS`, `NOR` or `SEL` is drawn left of the prompt mark and no longer in the status row. A row under 20 cells hides it.
 
