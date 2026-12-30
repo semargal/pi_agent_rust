@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **The context percent is right after a compaction.**
+  The status row kept the size from before the compaction until the next answer. It now shows an estimate of the shortened conversation with the system prompt and the tools; the next answer brings the real size.
+
 - **Send a waiting message now.**
   Enter during a turn still hands the message to the turn at its next safe point. A second Enter, with an empty editor, stops the turn and sends the waiting messages at once. Escape still stops the turn and returns them to the editor.
 

@@ -3460,6 +3460,28 @@ impl Agent {
         )
     }
 
+    /// Estimate the prompt of the next request with these messages: the system
+    /// prompt and the tool definitions count too.
+    #[must_use]
+    pub fn estimate_prompt_tokens(&self, messages: &[Message]) -> u64 {
+        let count = |text: &str| {
+            crate::token_count::count_tokens_for_model(
+                text,
+                self.provider.name(),
+                self.provider.model_id(),
+            )
+        };
+        let tools = self.active_tool_defs().iter().fold(0u64, |total, tool| {
+            total
+                .saturating_add(count(&tool.name))
+                .saturating_add(count(&tool.description))
+                .saturating_add(count(&tool.parameters.to_string()))
+        });
+        self.estimate_message_context_tokens(messages)
+            .saturating_add(self.system_prompt().map_or(0, count))
+            .saturating_add(tools)
+    }
+
     /// Include reminders and rewind projection outside the raw kept slice.
     /// Session replay owns those rules; estimates must not reimplement them.
     pub(crate) fn refresh_compaction_retained_tokens(
@@ -3509,6 +3531,27 @@ impl Agent {
         })
     }
 
+    /// The tools that a request offers: all but the discoverable ones that are
+    /// not promoted yet.
+    fn active_tool_defs(&self) -> Vec<ToolDef> {
+        let promoted = self
+            .promoted_tools
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default();
+        let registry = self.tools.snapshot();
+        registry
+            .tools()
+            .iter()
+            .filter(|t| !registry.is_discoverable(t.name()) || promoted.contains(t.name()))
+            .map(|t| ToolDef {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.parameters(),
+            })
+            .collect()
+    }
+
     /// Build context for a completion request.
     fn build_context(&mut self) -> Context<'_> {
         // `display` governs TUI rendering only: a hidden custom message still
@@ -3539,23 +3582,7 @@ impl Agent {
             .as_ref()
             .is_some_and(|cached| cached.0 == generation);
         if !cache_fresh {
-            let promoted = self
-                .promoted_tools
-                .lock()
-                .map(|set| set.clone())
-                .unwrap_or_default();
-            let registry = self.tools.snapshot();
-            let defs: Vec<ToolDef> = registry
-                .tools()
-                .iter()
-                .filter(|t| !registry.is_discoverable(t.name()) || promoted.contains(t.name()))
-                .map(|t| ToolDef {
-                    name: t.name().to_string(),
-                    description: t.description().to_string(),
-                    parameters: t.parameters(),
-                })
-                .collect();
-            self.cached_tool_defs = Some((generation, defs));
+            self.cached_tool_defs = Some((generation, self.active_tool_defs()));
         }
         let tools = Cow::Borrowed(
             self.cached_tool_defs

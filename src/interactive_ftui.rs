@@ -15317,7 +15317,8 @@ fn install_terminal_resume_forwarder(
 
 /// Capture what the status line shows from the live session and send it to
 /// the UI. The model is labelled the OMP way (display name, else id); the
-/// context figure is the last prompt's size against the model's window.
+/// context figure is the last prompt's size against the model's window, or an
+/// estimate of the next prompt when a compaction made that size stale.
 async fn send_status_snapshot(
     handle: &crate::sdk::AgentSessionHandle,
     cwd: &std::path::Path,
@@ -15338,22 +15339,24 @@ async fn send_status_snapshot(
     let totals = handle
         .with_session(|session| {
             let (_, usage) = crate::interactive::conversation_from_session(session);
-            let last_prompt = session
-                .to_messages_for_current_path()
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    crate::model::Message::Assistant(assistant) => Some(
-                        assistant.usage.input
-                            + assistant.usage.cache_read
-                            + assistant.usage.cache_write,
-                    ),
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let messages = session.to_messages_for_current_path();
+            let context_tokens = if compacted_since_last_answer(session) {
+                handle.session().agent.estimate_prompt_tokens(&messages)
+            } else {
+                messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        crate::model::Message::Assistant(assistant) => {
+                            Some(prompt_tokens(&assistant.usage))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
             (
                 usage,
-                last_prompt,
+                context_tokens,
                 session.get_name().unwrap_or_default(),
                 session.header.id.clone(),
                 if save_enabled {
@@ -15366,7 +15369,7 @@ async fn send_status_snapshot(
             )
         })
         .await;
-    let Ok((usage, last_prompt, session_name, session_id, path)) = totals else {
+    let Ok((usage, context_tokens, session_name, session_id, path)) = totals else {
         return;
     };
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
@@ -15384,7 +15387,7 @@ async fn send_status_snapshot(
             mode,
             cwd: home_relative(cwd),
             vcs: crate::interactive::read_vcs_info(cwd),
-            context_pct: context_percent(last_prompt, context_window),
+            context_pct: context_percent(context_tokens, context_window),
             context_window: context_window.unwrap_or(0),
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
@@ -15617,6 +15620,34 @@ fn home_relative(cwd: &std::path::Path) -> String {
                 }
             },
         )
+}
+
+const fn prompt_tokens(usage: &crate::model::Usage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
+}
+
+/// The answers that a compaction keeps report the prompt from before it. A
+/// stopped answer without a size brings no new figure.
+fn compacted_since_last_answer(session: &crate::session::Session) -> bool {
+    use crate::session::{SessionEntry, SessionMessage};
+    session
+        .entries_for_current_path()
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            SessionEntry::Compaction(_) => Some(true),
+            SessionEntry::Message(entry) => match &entry.message {
+                SessionMessage::Assistant { message } if prompt_tokens(&message.usage) > 0 => {
+                    Some(false)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// `used` prompt tokens as a whole percentage of `window`, capped at 100.
@@ -22470,6 +22501,71 @@ mod tests {
     /// and plan mode.
     #[test]
     fn status_snapshot_uses_the_catalog_name_and_last_prompt_context() {
+        let (snapshot, entry) = gpt_4o_status_snapshot(None, |stored, window| {
+            stored.append_message(gpt_4o_answer(window / 4, window / 4));
+        });
+        assert_eq!(snapshot.model, entry.model.status_label());
+        assert_ne!(snapshot.model, "openai/gpt-4o");
+        assert_eq!(snapshot.context_pct, 50);
+        assert_eq!(snapshot.mode, "act");
+    }
+
+    /// The kept answer still carries the size of the prompt before the
+    /// compaction, so the figure must not come from it.
+    #[test]
+    fn status_snapshot_estimates_the_context_after_a_compaction() {
+        let compact = |stored: &mut crate::session::Session, window: u64| {
+            let kept = stored.append_message(gpt_4o_answer(window / 2, window / 4));
+            stored.append_compaction(String::from("summary"), kept, window, None, None);
+        };
+        let (snapshot, _) = gpt_4o_status_snapshot(None, compact);
+        assert_eq!(snapshot.context_pct, 0);
+
+        // About a quarter of the window: the system prompt is in every request.
+        let prompt = " word".repeat(32_000);
+        let (snapshot, _) = gpt_4o_status_snapshot(Some(prompt.clone()), compact);
+        assert!(
+            (20..=35).contains(&snapshot.context_pct),
+            "{}",
+            snapshot.context_pct
+        );
+
+        // The next answer brings the real size again.
+        let (snapshot, _) = gpt_4o_status_snapshot(Some(prompt), |stored, window| {
+            compact(stored, window);
+            stored.append_message(gpt_4o_answer(window / 10, 0));
+        });
+        assert_eq!(snapshot.context_pct, 10);
+    }
+
+    fn gpt_4o_answer(input: u64, cache_read: u64) -> crate::session::SessionMessage {
+        crate::session::SessionMessage::Assistant {
+            message: crate::model::AssistantMessage {
+                content: Vec::new(),
+                api: String::from("openai-responses"),
+                provider: String::from("openai"),
+                model: String::from("gpt-4o"),
+                usage: crate::model::Usage {
+                    input,
+                    cache_read,
+                    ..crate::model::Usage::default()
+                },
+                stop_reason: crate::model::StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 0,
+            },
+        }
+    }
+
+    /// `fill` gets the session and the context window of the model.
+    fn gpt_4o_status_snapshot(
+        system_prompt: Option<String>,
+        fill: impl FnOnce(&mut crate::session::Session, u64),
+    ) -> (
+        crate::interactive::FtuiStatusSnapshot,
+        crate::models::ModelEntry,
+    ) {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("runtime");
@@ -22483,27 +22579,13 @@ mod tests {
         let agent = crate::agent::Agent::new(
             provider,
             crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
-            crate::agent::AgentConfig::default(),
+            crate::agent::AgentConfig {
+                system_prompt,
+                ..crate::agent::AgentConfig::default()
+            },
         );
         let mut stored = crate::session::Session::in_memory();
-        let window = u64::from(entry.model.context_window);
-        stored.append_message(crate::session::SessionMessage::Assistant {
-            message: crate::model::AssistantMessage {
-                content: Vec::new(),
-                api: String::from("openai-responses"),
-                provider: String::from("openai"),
-                model: String::from("gpt-4o"),
-                usage: crate::model::Usage {
-                    input: window / 4,
-                    cache_read: window / 4,
-                    ..crate::model::Usage::default()
-                },
-                stop_reason: crate::model::StopReason::Stop,
-                stop_details: None,
-                error_message: None,
-                timestamp: 0,
-            },
-        });
+        fill(&mut stored, u64::from(entry.model.context_window));
         let session = crate::agent::AgentSession::new(
             agent,
             Arc::new(asupersync::sync::Mutex::new(stored)),
@@ -22520,10 +22602,7 @@ mod tests {
         let Ok(PiMsg::StatusSnapshot(snapshot)) = agent_rx.try_recv() else {
             panic!("no status snapshot sent");
         };
-        assert_eq!(snapshot.model, entry.model.status_label());
-        assert_ne!(snapshot.model, "openai/gpt-4o");
-        assert_eq!(snapshot.context_pct, 50);
-        assert_eq!(snapshot.mode, "act");
+        (snapshot, entry)
     }
 
     /// Mid-turn input on the default stack: Enter steers the running turn,
