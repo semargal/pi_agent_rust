@@ -4699,7 +4699,7 @@ mod tests {
             messages: vec![crate::model::Message::assistant(crate::model::AssistantMessage {
                 api: "openai-completions".to_string(),
                 provider: "morse".to_string(),
-                model: fixed.model.id.clone(),
+                model: fixed.model.id,
                 content: vec![
                     crate::model::ContentBlock::Thinking(crate::model::ThinkingContent {
                         thinking: "fixed reasoning survives continuation".to_string(),

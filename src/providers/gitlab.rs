@@ -2699,7 +2699,7 @@ mod tests {
             ),
         ];
         cases.push((
-            (0..MAX_GITLAB_HEADER_COUNT + 1)
+            (0..=MAX_GITLAB_HEADER_COUNT)
                 .map(|index| (format!("X-Header-{index}"), "value".to_string()))
                 .collect(),
             headers(&[]),

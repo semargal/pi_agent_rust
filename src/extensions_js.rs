@@ -77,8 +77,11 @@ use package_resolution::{PackageError, PackageMode, ResolutionLog};
 macro_rules! compressed_js_literal {
     ($source:expr) => {{
         const RAW_LEN: usize = ($source).len();
+        // The macro also takes strings that are not a file.
+        #[allow(clippy::string_lit_as_bytes)]
         const COMPRESSED_LEN: usize =
             crate::embedded_assets::lzss_compressed_len(($source).as_bytes());
+        #[allow(clippy::string_lit_as_bytes)]
         static COMPRESSED: [u8; COMPRESSED_LEN] =
             crate::embedded_assets::lzss_compress::<COMPRESSED_LEN>(($source).as_bytes());
         crate::embedded_assets::lzss_decompress(&COMPRESSED, RAW_LEN)
@@ -53194,7 +53197,7 @@ return checks;
                 .expect("create runtime");
             runtime
                 .eval(
-                    r#"
+                    r"
 globalThis.sharedPipeDestination = { done: false, checks: 0 };
 (async () => {
     const { Readable, Writable, promises } = await import('node:stream');
@@ -53254,7 +53257,7 @@ globalThis.sharedPipeDestination = { done: false, checks: 0 };
         'only the explicit owner end finalizes the destination once');
     result.done = true;
 })().catch(error => { globalThis.sharedPipeDestination.error = String(error); });
-"#,
+",
                 )
                 .await
                 .expect("exercise borrowed writable lifetime");
@@ -53273,7 +53276,7 @@ globalThis.sharedPipeDestination = { done: false, checks: 0 };
                 .expect("create runtime");
             runtime
                 .eval(
-                    r#"
+                    r"
 globalThis.pipeEndPolicy = { done: false, checks: 0 };
 (async () => {
     const { Readable, Writable } = await import('node:stream');
@@ -53324,7 +53327,7 @@ globalThis.pipeEndPolicy = { done: false, checks: 0 };
     late.end();
     result.done = true;
 })().catch(error => { globalThis.pipeEndPolicy.error = String(error); });
-"#,
+",
                 )
                 .await
                 .expect("exercise per-connection pipe end policy");
@@ -57114,7 +57117,7 @@ return checks;
             let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
                 .await
                 .expect("create copy scope runtime");
-            let script = r#"
+            let script = r"
 globalThis.copyScope = { done: false };
 (async () => {
     const fs = await import('node:fs');
@@ -57169,7 +57172,7 @@ globalThis.copyScope = { done: false };
     __pi_end_extension(__pi_test_secret);
     globalThis.copyScope = { ...result, done: true };
 })().catch(error => { globalThis.copyScope.error = String(error); });
-"#;
+";
             runtime
                 .eval(&privileged_test_script(&runtime, script))
                 .await

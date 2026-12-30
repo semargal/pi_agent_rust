@@ -33358,7 +33358,7 @@ export default function init(pi) {
         assert_eq!(value["reasoning"], true);
         assert_eq!(value["fixedReasoning"], true);
 
-        let mut opt_out = fixed.clone();
+        let mut opt_out = fixed;
         opt_out.compat.as_mut().unwrap().thinking_level_map = None;
         for entry in [
             dummy_entry("adjustable", true),
@@ -34130,7 +34130,7 @@ export default function init(pi) {
                 {
                     let cx = AgentCx::for_request();
                     let stored = store.lock(cx.cx()).await.expect("stored session");
-                    assert_eq!(stored.entries.len(), if !fixed && reasoning { 1 } else { 0 });
+                    assert_eq!(stored.entries.len(), usize::from(!fixed && reasoning));
                 }
                 drop(in_tx);
                 server.await.expect("RPC shutdown");

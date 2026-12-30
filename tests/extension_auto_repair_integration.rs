@@ -603,7 +603,7 @@ export default function(pi) {
             .all(|record| record.kind == ModuleResolutionKind::Resolved),
         "real package behavior must not contain substitutions: {snapshot:?}"
     );
-    let report = PreflightReport::from_findings(spec.extension_id.clone(), Vec::new())
+    let report = PreflightReport::from_findings(spec.extension_id, Vec::new())
         .with_module_resolution(snapshot.clone());
     assert_eq!(report.verdict, PreflightVerdict::Pass);
     assert_eq!(report.module_resolution, Some(snapshot));

@@ -286,9 +286,7 @@ pub fn detect(path_var: Option<&OsStr>, pi_dir: &Path) -> Detection {
     if !on_path("node", path_var) {
         missing.push(Missing::Node);
     }
-    if !pi_dir.is_dir() {
-        missing.push(Missing::PiFolder(pi_dir.to_path_buf()));
-    } else {
+    if pi_dir.is_dir() {
         let cache = pi_dir.join(PI_MODEL_CACHE);
         if !cache.is_file() {
             missing.push(Missing::ModelCache(cache));
@@ -301,6 +299,8 @@ pub fn detect(path_var: Option<&OsStr>, pi_dir: &Path) -> Detection {
         if !package.is_file() {
             missing.push(Missing::Package(package));
         }
+    } else {
+        missing.push(Missing::PiFolder(pi_dir.to_path_buf()));
     }
     Detection {
         claude: on_path("claude", path_var),

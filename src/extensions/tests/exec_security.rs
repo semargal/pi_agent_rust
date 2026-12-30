@@ -322,6 +322,8 @@ fn format_and_binary_names_are_not_a_recursive_delete() {
 }
 
 #[test]
+// Shell text, not a format string.
+#[allow(clippy::literal_string_with_formatting_args)]
 fn real_recursive_deletes_stay_blocked() {
     let lines = [
         "rm -rf /",
