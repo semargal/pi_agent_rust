@@ -114,6 +114,9 @@ struct RunData {
     initial_input_handed_off: bool,
     yield_barrier: Option<YieldBarrier>,
     cancelled: bool,
+    /// The abort was a forced send: run the waiting input next.
+    #[cfg_attr(not(feature = "ftui"), allow(dead_code))]
+    continue_after_abort: bool,
     completed_successfully: bool,
 }
 
@@ -155,6 +158,7 @@ impl Run {
                 initial_input_handed_off: false,
                 yield_barrier: None,
                 cancelled: false,
+                continue_after_abort: false,
                 completed_successfully: false,
             }),
             abort,
@@ -390,6 +394,8 @@ impl SessionControlHandle {
     pub fn abort(&self) -> bool {
         {
             let mut data = lock(&self.run.data);
+            // A plain abort wins over an earlier `abort_and_continue`.
+            data.continue_after_abort = false;
             if !data.accepting_input {
                 return false;
             }
@@ -398,6 +404,30 @@ impl SessionControlHandle {
         }
         self.run.abort.abort();
         true
+    }
+
+    /// Abort this turn so its waiting input can run at once as the next turn.
+    /// Returns false, and aborts nothing, when no input waits, a yield barrier
+    /// owns it, or the turn no longer accepts input. The host runs the input.
+    #[cfg(feature = "ftui")]
+    pub(crate) fn abort_and_continue(&self) -> bool {
+        {
+            let mut data = lock(&self.run.data);
+            if !data.accepting_input || data.pending.is_empty() || data.yield_barrier.is_some() {
+                return false;
+            }
+            data.accepting_input = false;
+            data.cancelled = true;
+            data.continue_after_abort = true;
+        }
+        self.run.abort.abort();
+        true
+    }
+
+    /// Whether the host must run the waiting input after this aborted turn.
+    #[cfg(feature = "ftui")]
+    pub(crate) fn continues_after_abort(&self) -> bool {
+        lock(&self.run.data).continue_after_abort
     }
 
     /// Reclaim all still-unclaimed inputs in their original admission order.

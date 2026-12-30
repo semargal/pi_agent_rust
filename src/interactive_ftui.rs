@@ -6532,6 +6532,39 @@ impl PiFtuiModel {
             .and_then(|(_, branch)| branch.clone())
     }
 
+    /// Enter with an empty editor while messages wait: stop the running turn
+    /// and send them now. Without waiting messages it does nothing.
+    fn force_queued_input(&mut self) {
+        if self.live_goal().is_some() {
+            return;
+        }
+        if self
+            .live_turn_control()
+            .is_some_and(|control| control.abort_and_continue())
+        {
+            self.scroll_from_tail = 0;
+            self.push_entry(
+                EntryRole::System,
+                String::from("Stopping this turn to send your message now..."),
+            );
+        }
+    }
+
+    /// Messages the running turn has not taken yet.
+    fn waiting_messages(&self) -> usize {
+        if self.live_goal().is_some() {
+            return 0;
+        }
+        self.live_turn_control().map_or(0, |control| {
+            let snapshot = control.snapshot();
+            if snapshot.accepting_input && !control.has_yield_barrier() {
+                snapshot.pending_steering + snapshot.pending_follow_up
+            } else {
+                0
+            }
+        })
+    }
+
     /// Alt+Up retains unsent steering and follow-ups in their native order.
     /// A newer draft stays in the editor; frozen input waits for explicit
     /// review. The mailbox transfers each message exactly once.
@@ -6734,6 +6767,9 @@ impl PiFtuiModel {
             return;
         }
         if trimmed.is_empty() {
+            if self.state == AgentUiState::Working {
+                self.force_queued_input();
+            }
             return;
         }
         // Routing and busy admission must inspect the same sanitized token:
@@ -11458,7 +11494,10 @@ impl PiFtuiModel {
                     |tool| format!("running {tool} ..."),
                 )
             });
-            format!("{spin} {activity}")
+            match self.waiting_messages() {
+                0 => format!("{spin} {activity}"),
+                count => format!("{spin} {activity} · {count} waiting, enter sends now"),
+            }
         } else if let Some(busy) = self.busy_label() {
             let spin = DOTS[self.spinner.current_frame % DOTS.len()];
             format!("{spin} {busy}")
@@ -13079,13 +13118,20 @@ async fn run_controlled_turn_with_admission(
     };
     // The SDK result is the durability boundary. A successful cap must stop
     // the outer continuation loop just like an abort or terminal failure.
+    // A forced send stops the turn only to run the waiting input next. Escape
+    // on the owning operation, or an unsent first input, still pauses.
+    let forced = control.continues_after_abort()
+        && initial_restore.is_none()
+        && inherited_abort
+            .as_ref()
+            .is_none_or(|abort| !abort.is_aborted());
     let stopped = match &result {
+        Err(crate::error::Error::Aborted) => !forced,
         Err(_) => true,
+        Ok(message) if message.stop_reason == crate::model::StopReason::Aborted => !forced,
         Ok(message) => {
-            matches!(
-                message.stop_reason,
-                crate::model::StopReason::Aborted | crate::model::StopReason::Error
-            ) || crate::agent::time_cap_marker(message).is_some()
+            message.stop_reason == crate::model::StopReason::Error
+                || crate::agent::time_cap_marker(message).is_some()
         }
     };
     report_turn_result(result, agent_tx);
@@ -25514,6 +25560,120 @@ mod tests {
                 .await
                 .expect("paused turn must drain after cancellation");
         });
+    }
+
+    /// Poll `turn` until the provider has seen `calls` requests.
+    async fn poll_until_calls(
+        turn: &mut std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
+        provider: &NativePromptProbe,
+        calls: usize,
+    ) {
+        let entered = futures::future::poll_fn(|cx| {
+            assert!(turn.as_mut().poll(cx).is_pending(), "the turn ended early");
+            if provider.calls.lock().unwrap().len() == calls {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        asupersync::time::timeout(
+            asupersync::time::wall_now(),
+            Duration::from_secs(5),
+            entered,
+        )
+        .await
+        .expect("the provider must get the request");
+    }
+
+    #[test]
+    fn a_forced_send_runs_waiting_messages_next_and_a_plain_abort_returns_them() {
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let provider = Arc::new(NativePromptProbe {
+                pause_after_record: true,
+                ..Default::default()
+            });
+            let mut handle = native_prompt_handle(Arc::clone(&provider));
+            let (tx, rx) = mpsc::channel();
+            let controls: TurnControlSlot = Arc::default();
+            let mut turn = Box::pin(run_prompt_turn(
+                &mut handle,
+                "first".into(),
+                Vec::new(),
+                &tx,
+                &controls,
+            ));
+            let live = || controls.lock().unwrap().current.clone().unwrap();
+            poll_until_calls(&mut turn, &provider, 1).await;
+            assert!(!live().abort_and_continue(), "nothing waits yet");
+            assert!(live().snapshot().accepting_input);
+            let text = |text: &str| crate::model::UserContent::Text(text.to_owned());
+            live()
+                .steer_with_content(&text("urgent"), "urgent")
+                .unwrap();
+            assert!(live().abort_and_continue());
+
+            // The waiting message starts the next turn without a review.
+            poll_until_calls(&mut turn, &provider, 2).await;
+            let sent = format!("{:?}", provider.calls.lock().unwrap()[1].content);
+            assert!(sent.contains("urgent"), "{sent}");
+            assert_eq!(live().snapshot().pending_steering, 0, "sent once");
+            assert!(
+                !rx.try_iter()
+                    .any(|message| matches!(message, PiMsg::RestorePreparedInput(_))),
+                "a forced send returns nothing to the editor"
+            );
+
+            // Escape wins over a forced send that has not finished yet.
+            live().steer_with_content(&text("later"), "later").unwrap();
+            assert!(live().abort_and_continue());
+            assert!(!live().abort());
+            asupersync::time::timeout(asupersync::time::wall_now(), Duration::from_secs(5), turn)
+                .await
+                .expect("the aborted turn must drain");
+            assert_eq!(provider.calls.lock().unwrap().len(), 2);
+            assert!(
+                rx.try_iter()
+                    .any(|message| matches!(message, PiMsg::RestorePreparedInput(_))),
+                "a plain abort returns the message for review"
+            );
+        });
+    }
+
+    #[test]
+    fn a_second_enter_forces_the_waiting_message_and_an_empty_enter_alone_does_nothing() {
+        let mut handle = dequeue_test_session();
+        // Never polled: the lane is live until the turn is dropped.
+        let turn = handle.prompt_controlled(String::from("start"), |_| {});
+        let control = turn.control();
+        let (_agent_tx, rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx).with_turn_control(published_turn_control(control.clone()));
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let enter = |sim: &mut ProgramSimulator<PiFtuiModel>| {
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        };
+        let hint = "1 waiting, enter sends now";
+        enter(&mut sim);
+        assert!(control.snapshot().accepting_input, "no message, no abort");
+        assert!(!frame_with_cursor(sim.model(), 80, 12).0.contains(hint));
+
+        type_str(&mut sim, "stop that");
+        enter(&mut sim);
+        assert!(control.snapshot().accepting_input, "one enter only queues");
+        assert!(frame_with_cursor(sim.model(), 80, 12).0.contains(hint));
+
+        enter(&mut sim);
+        assert!(!control.snapshot().accepting_input);
+        assert!(control.continues_after_abort());
+        assert_eq!(control.snapshot().pending_steering, 1, "the text is kept");
+        assert!(!frame_with_cursor(sim.model(), 80, 12).0.contains(hint));
+        drop(turn);
     }
 
     #[test]

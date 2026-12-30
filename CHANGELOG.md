@@ -16,6 +16,9 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Send a waiting message now.**
+  Enter during a turn still hands the message to the turn at its next safe point. A second Enter, with an empty editor, stops the turn and sends the waiting messages at once. Escape still stops the turn and returns them to the editor.
+
 - **A scrolled view stays in place.**
   The rows on screen no longer move while an answer streams in. End with an empty editor follows the stream again.
 
