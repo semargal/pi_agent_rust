@@ -10,14 +10,14 @@ use ftui::{
 };
 use pi::agent::{Agent, AgentConfig, AgentSession};
 use pi::compaction::ResolvedCompactionSettings;
-use pi::interactive::{PiMsg, conversation_from_session};
-use pi::interactive_ftui::{PiFtuiModel, TurnControlState, UiCommand, agent_event_to_pi_msgs};
 use pi::model::{AssistantMessage, ContentBlock, Message, StopReason};
 use pi::provider::StreamOptions;
 use pi::providers::openai::OpenAIProvider;
 use pi::sdk::{AgentSessionHandle, EventListeners};
 use pi::session::Session;
 use pi::tools::ToolRegistry;
+use pi_ui::interactive::{PiMsg, conversation_from_session};
+use pi_ui::interactive_ftui::{PiFtuiModel, TurnControlState, UiCommand, agent_event_to_pi_msgs};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
@@ -319,7 +319,11 @@ impl Input {
         let mut script = self.script.lock().expect("script");
         let body = rows[1..usize::from(ROWS - 3)].join("\n");
         let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let input = rows[usize::from(ROWS - 2)].trim();
+        // The prompt mark is not part of the draft.
+        let input = rows[usize::from(ROWS - 2)]
+            .trim()
+            .trim_start_matches('❯')
+            .trim_start();
         assert!(
             Instant::now() < script.deadline,
             "wire UI stalled at {:?}:\n{}",
@@ -646,7 +650,7 @@ fn run_ui(mode: Mode, path: &Path, url: &str, ack: mpsc::SyncSender<usize>) {
     let config = ProgramConfig {
         intercept_signals: false,
         ..ProgramConfig::fullscreen()
-            .with_budget(pi::interactive_ftui::frame_budget())
+            .with_budget(pi_ui::interactive_ftui::frame_budget())
             .with_forced_size(COLS, ROWS)
     };
     let mut capabilities = TerminalCapabilities::basic();
