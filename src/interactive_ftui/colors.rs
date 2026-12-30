@@ -1,6 +1,7 @@
 //! The two fixed color schemes of the FTUI stack: the dark one is what the
 //! stack always drew, the light one has the same hues, darkened until the
-//! contrast against white is at least 5.5. No color is computed at run time.
+//! contrast against white is at least 5.5, except the soft low-usage green.
+//! No color is computed at run time.
 //! A theme picks one with `Theme::is_light`; the colors a theme defines itself
 //! (accent, muted, error, warning, foreground) come from the theme.
 
@@ -127,7 +128,8 @@ pub(super) const LIGHT: Scheme = Scheme {
     caution: rgb(176, 69, 69),
     usage_high: rgb(169, 74, 74),
     usage_mid: rgb(124, 101, 55),
-    usage_low: rgb(85, 110, 85),
+    // A bar, not body text: the soft green of the dark theme, under 5.5 on purpose.
+    usage_low: rgb(135, 175, 135),
     shell_green: rgb(28, 119, 70),
     // Light backgrounds in the same cool blue tone as the dark table.
     table_base_bg: rgb(0xf3, 0xf5, 0xfa),

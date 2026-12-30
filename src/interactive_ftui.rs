@@ -30096,6 +30096,11 @@ mod tests {
     /// The least contrast against white that text may have on a light theme.
     const LIGHT_MIN_CONTRAST: f64 = 5.5;
 
+    /// Too pale for a light theme. The low-usage green is soft on purpose.
+    fn too_pale(color: ftui::PackedRgba) -> bool {
+        color != colors::LIGHT.usage_low && contrast_with_white(color) < LIGHT_MIN_CONTRAST
+    }
+
     /// The visible cells with no background of their own: the ones that must
     /// be readable on a light theme.
     fn plain_text_cells(
@@ -30397,9 +30402,7 @@ mod tests {
         let dim = ftui::render::cell::StyleFlags::DIM;
         let bad: Vec<_> = cells
             .iter()
-            .filter(|(_, cell)| {
-                contrast_with_white(cell.fg) < LIGHT_MIN_CONTRAST || cell.attrs.has_flag(dim)
-            })
+            .filter(|(_, cell)| too_pale(cell.fg) || cell.attrs.has_flag(dim))
             .collect();
         let (_, first) = bad.first()?;
         let text: String = bad.iter().map(|(ch, _)| *ch).take(50).collect();
@@ -30636,7 +30639,7 @@ mod tests {
         assert!(!widget_cells.is_empty(), "the widget draws");
         let bad: Vec<_> = widget_cells
             .iter()
-            .filter(|(_, cell)| contrast_with_white(cell.fg) < LIGHT_MIN_CONTRAST)
+            .filter(|(_, cell)| too_pale(cell.fg))
             .map(|(ch, cell)| (*ch, cell.fg))
             .collect();
         assert!(
@@ -30655,10 +30658,7 @@ mod tests {
     #[test]
     fn the_light_scheme_is_readable_on_white() {
         for (name, color) in colors::LIGHT.text_colors() {
-            assert!(
-                contrast_with_white(color) >= LIGHT_MIN_CONTRAST,
-                "{name}: {color:?}"
-            );
+            assert!(!too_pale(color), "{name}: {color:?}");
         }
         // The colors the built-in light theme defines for text.
         let palette = FtuiPalette::from_theme(&crate::theme::Theme::light());
