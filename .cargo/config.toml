@@ -20,6 +20,10 @@ rustflags = ["-Z", "threads=4", "-Cllvm-args=-enable-machine-outliner=always"]
 [target.'cfg(target_os = "freebsd")']
 rustflags = ["-L", "/usr/local/lib"]
 
+# No warning gets lost: each one is an error, in check, build and test.
+[build]
+warnings = "deny"
+
 [env]
 PKG_CONFIG_PATH = { value = "/usr/local/libdata/pkgconfig", force = false }
 
