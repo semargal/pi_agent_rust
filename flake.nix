@@ -50,7 +50,7 @@
       });
 
       devShells = eachSystem (pkgs: {
-        default = pkgs.mkShell { packages = [ (toolchain pkgs) ]; };
+        default = pkgs.mkShell { packages = [ (toolchain pkgs) pkgs.just ]; };
       });
 
       nixosModules.default = import ./nix/module.nix self;

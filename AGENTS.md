@@ -13,11 +13,9 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 ## RULE 0.5 - SUITE-WIDE INTEGRITY, PERF, AND WORK-GRAPH RULES
 
 The suite-wide integrity, performance, and work-graph rules below are **self-contained and
-canonical in this file** so every agent on macOS, Linux, isolated checkouts, and remote RCH
-workers has immediate, identical access to them. (If a host-level `../AGENTS.md` — such as
-`/Users/jemanuel/projects/AGENTS.md` on macOS or `/data/projects/AGENTS.md` on Linux/RCH workers —
-is present on disk, read it as supplemental host/tooling context; never assume `/data/projects/AGENTS.md`
-exists.)
+canonical in this file** so every agent has immediate, identical access to them. (If a host-level
+`../AGENTS.md` is present on disk, read it as supplemental host/tooling context; never assume that
+it exists.)
 
 ### Named Reward-Hacking Patterns (ALL FORBIDDEN)
 
@@ -68,18 +66,20 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
-## Git Branch: ONLY Use `main`, NEVER `master`
+## Git Branches: Feature Branches in Worktrees, Merged Into `rpi`
 
-**The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
+**`rpi` is the main branch of this fork. `main` follows upstream: never commit to it.**
 
-- **All work happens directly on `main`** — never create or work on side/feature branches; commit and push directly on `main`
-- **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing
-- **The `master` branch must stay synchronized with `main`** — keep local `master` fast-forwarded to `main` and, after pushing to `main`, also push to `master`:
+- **One branch and one worktree per task**, from a freshly fetched `origin/rpi`:
   ```bash
-  git fetch . main:master
-  git push origin main
-  git push origin main:master
+  git fetch origin
+  git worktree add -b <type>/<slug> .worktrees/<slug> origin/rpi
   ```
+- `<type>` is the commit type: `feat`, `fix`, `docs`, `build`, `refactor`
+- `.worktrees/` stays out of git (`.git/info/exclude`)
+- **Rebase on `origin/rpi` before the merge**, then fast-forward `rpi`. No merge commits, except for merges from upstream
+- **Push only after the user says so**
+- **Never reference `master` in code or docs**
 
 ---
 
@@ -117,7 +117,7 @@ strip = true        # Remove debug symbols
 
 [profile.dist]
 inherits = "release"
-opt-level = 3       # Shipping binaries built by DSR (no arbitrary size ceiling)
+opt-level = 3       # Shipping binaries (no arbitrary size ceiling)
 ```
 
 jemalloc is opt-in via `--features jemalloc` for allocation-heavy benchmark variants.
@@ -176,56 +176,52 @@ details would pull this project away from the product we want to build.
 - User-facing copy must not call Pi Rust a drop-in replacement. Describe the
   actual supported behavior and independently valuable product surface.
 
-## Build, Quality, and Release Authority: DSR Only
+## Build and Quality Commands: the `justfile`
 
 **NEVER use GitHub Actions for this repository, for any reason.** Do not enable,
 dispatch, rerun, cancel, or cite a GitHub Actions workflow as evidence. Workflow
 files may remain in the tree as historical reference, but they are permanently
 non-authoritative and must stay disabled.
 
-- Doodlestein Self-Releaser (`dsr`) is the exclusive quality, cross-platform
-  build, packaging, signing, and release authority.
-- Use `dsr quality --tool pi_agent_rust`, `dsr build pi_agent_rust`, and
-  `dsr release pi_agent_rust <version>` (or the corresponding fail-closed DSR
-  operation) instead of any Actions workflow or ad hoc release upload.
-- RCH is an implementation detail that DSR may use to offload compilation.
-  Agents must not invoke Cargo or RCH directly as an alternate quality path.
-- A tag, local binary, RCH result, or source build is not a release. A release
-  exists only after DSR publishes the expected artifacts and DSR verification
-  succeeds against the public release.
+- The prepared commands are in the `justfile`. `just` lists them. The dev shell
+  (`nix develop`) has `just` and the pinned Rust toolchain.
+- Run them from the root of your worktree. Use plain Cargo only for something
+  that no recipe covers.
+- The order is always: check, Clippy, tests, then a full build.
+- `just build` builds the `rpi` package with nix. NixOS installs it from this
+  flake. The fork publishes no other release.
 
 ---
 
 ## Compiler and Test Checks (CRITICAL)
 
-**After any substantive code changes, use the one authoritative quality entry
-point:**
+**After any substantive code change:**
 
 ```bash
-dsr quality --tool pi_agent_rust
+just ui                   # fast check while you edit the terminal front-end
+just lint                 # format, Clippy on all targets, the nix features
+just test-ui [filter]     # unit tests of the terminal front-end
+just test-core <filter>   # unit tests of the core
+just test-cli <file>      # one test file that starts the program
+just ready                # before a push: lint, front-end tests, nix build
 ```
 
-The registered DSR recipe owns formatting, compiler checks, Clippy, unit,
-conformance, integration, and required feature lanes. Do not run the underlying
-Cargo commands directly, and do not use a direct RCH invocation as a substitute.
-DSR owns target/temp placement and any RCH delegation needed to avoid local
-contention.
+Every warning is an error (`[build] warnings` in `.cargo/config.toml`). Fix the
+cause; do not turn the warning off.
 
-If the repository's load-admission rule blocks DSR, record the exact hold and
-leave the relevant Bead open. Static review is useful but does not become a
-compile, test, or quality claim.
+Name the commands that you ran and their results. Static review is useful but
+does not become a compile, test, or quality claim.
 
 If you see errors, **carefully understand and resolve each issue**. Read sufficient context to fix them the RIGHT way.
 
 ### Enumerate whole-tree breakage in one pass, not one error at a time
 
-Clippy stops at the first error per run, so a change that breaks many targets
-looks like one problem and then another and then another. Getting the whole
-list at once is worth the extra run:
+Plain Clippy stops at the first error per run, so a change that breaks many
+targets looks like one problem and then another and then another. `just clippy`
+gets the whole list at once:
 
 ```bash
-cargo clippy --locked --all-targets --keep-going 2>&1 | grep -E 'overflow|error\[' -A2
-cargo check  --locked --all-targets --keep-going --message-format short
+just clippy 2>&1 | grep -E 'overflow|error\[' -A2
 ```
 
 `--keep-going` builds every remaining target instead of stopping. On
@@ -245,9 +241,9 @@ Install section of `docs/sdk.md`.
 
 ## Testing
 
-The DSR quality recipe runs the project's required test lanes. Individual
-test names below describe coverage domains; they are not permission to bypass
-DSR with direct Cargo commands.
+Run the tests of the parts that you changed with the `just test-*` recipes. The
+names below describe coverage domains. Tests that use the terminal front-end or
+start the program belong to `crates/pi-cli`; all others belong to the core.
 
 ### Test Categories
 
@@ -370,7 +366,7 @@ This port uses two key sibling-ecosystem crates (pinned from crates.io in `Cargo
 | Metric | Target | Notes |
 |--------|--------|-------|
 | Startup time | <100ms | No heavy initialization |
-| Shipping build (`--profile dist`) | Speed-optimized (`opt-level = 3`) | DSR builds shipping binaries with `[profile.dist]` (LTO + strip, no arbitrary binary-size ceiling per operator policy; `release` remains only for historical perf-budget schema checks) |
+| Shipping build (`--profile dist`) | Speed-optimized (`opt-level = 3`) | `[profile.dist]` (LTO + strip, no arbitrary binary-size ceiling per operator policy; `release` remains only for historical perf-budget schema checks) |
 | TUI framerate | 60fps | Differential rendering |
 | Memory (idle) | <50MB | No leaks on long sessions |
 
@@ -404,11 +400,11 @@ The port uses fixture-based conformance tests to validate behavior matches expec
 ### Running Conformance Tests
 
 ```bash
-dsr quality --tool pi_agent_rust
+nix develop -c cargo test --locked -p pi_agent_rust --test conformance_fixtures
 ```
 
-Conformance is part of that fail-closed recipe. Do not substitute a hand-picked
-subset for the authoritative result.
+Say which conformance tests you ran. A subset is not a result for the whole
+suite.
 
 ---
 
@@ -496,7 +492,7 @@ work five times in one day (last: `5d3eb35a`).
   this session depending on cache warmth, a three-check cycle 25–45, and a
   change usually needs two or three cycles before it is committable.
   A lease taken when you start routinely expires before you commit. Use
-  `--ttl 14400` for a session that will run dsr, or renew while you wait. On
+  `--ttl 14400` for a session that will run `just lint`, or renew while you wait. On
   2026-09-11 a lease on three files expired at 02:47:01Z and the sweeper
   committed those exact three files at 02:47:18Z.
 - **Never commit into someone else's reservation.** If the guard names a
@@ -544,7 +540,7 @@ Beads provides a lightweight, dependency-aware issue database and CLI (`br` - be
 - **Single source of truth:** Beads for task status/priority/dependencies; Agent Mail for conversation and audit
 - **Shared identifiers:** Use Beads issue ID (e.g., `br-123`) as Mail `thread_id` and prefix subjects with `[br-123]`
 - **Reservations:** When starting a task, call `file_reservation_paths()` with the issue ID in `reason`
-- **Outcome beads close on the outcome, not on the tooling:** a bead whose title names a run, a measurement, a published artifact, or a gate result closes only with that artifact's path and source SHA in the close reason. A shipped script, a dry run, a "blocked on RCH/DSR" note, or a static review closes nothing; leave the bead open with the exact hold recorded (this rule exists because three evidence beads were closed that way on 2026-08-28 and reopened on 2026-09-01)
+- **Outcome beads close on the outcome, not on the tooling:** a bead whose title names a run, a measurement, a published artifact, or a gate result closes only with that artifact's path and source SHA in the close reason. A shipped script, a dry run, a "blocked" note, or a static review closes nothing; leave the bead open with the exact hold recorded (this rule exists because three evidence beads were closed that way on 2026-08-28 and reopened on 2026-09-01)
 
 ### Typical Agent Flow
 
@@ -786,15 +782,6 @@ That failure happened at epic scale on 2026-08-24 (bd-33df9): five modules lande
 
 ---
 
-## RCH — DSR-Managed Compilation Transport
-
-RCH can offload compilation to remote workers, but agents do not invoke it
-directly in this repository. DSR decides when and how RCH is used and remains
-the only quality/build authority. An RCH result outside DSR is diagnostic only
-and cannot satisfy a Bead, integration, or release gate.
-
----
-
 ## ast-grep vs ripgrep
 
 **Use `ast-grep` when structure matters.** It parses code and matches AST nodes, ignoring comments/strings, and can **safely rewrite** code.
@@ -917,7 +904,6 @@ git add <files>         # Stage code changes
 br sync --flush-only    # Export beads to JSONL
 git add .beads/         # Stage beads changes
 git commit -m "..."     # Commit everything together
-git push                # Push to remote
 ```
 
 ### Best Practices
@@ -932,32 +918,26 @@ git push                # Push to remote
 
 ## Landing the Plane (Session Completion)
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
+**When ending a work session**, you MUST complete ALL steps below.
 
 **MANDATORY WORKFLOW:**
 
 1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
+2. **Run quality gates** (if code changed) - `just ready`
 3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
+4. **Commit on the task branch**, rebased on `origin/rpi`:
    ```bash
-   git pull --rebase
+   git fetch origin
+   git rebase origin/rpi
    br sync --flush-only    # Export beads to JSONL (no git ops)
    git add .beads/         # Stage beads changes
    git add <other files>   # Stage code changes
    git commit -m "..."     # Commit everything
-   git push
-   git status  # MUST show "up to date with origin"
    ```
-5. **Clean up** - Clear stashes, prune remote branches
-6. **Verify** - All changes committed AND pushed
-7. **Hand off** - Provide context for next session
+5. **Hand off** - Say that the branch is ready to push, what you ran, and what is left
+6. **Push** only after the user says so
 
 **CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
 - Stage only the files YOU changed (`git add <files>`, never `git add -A` or
   `git add .`). Other sessions' uncommitted work must stay uncommitted until
   they commit it; sweeping it into your commit under your message hides what
@@ -1009,7 +989,7 @@ Next steps (pick one)
 
 1. Decide how to handle the unrelated modified files above so we can resume cleanly.
 2. Triage beads_rust-orko (clippy/cargo warnings) and beads_rust-ydqr (rustfmt failures).
-3. If you want a full suite run later, fix the reported blockers and re-run `dsr quality --tool pi_agent_rust`.
+3. If you want a full suite run later, fix the reported blockers and re-run `just ready`.
 ```
 
 NEVER EVER DO THAT AGAIN. The answer is literally ALWAYS the same: those are changes created by the potentially dozen of other agents working on the project at the same time. This is not only a common occurence, it happens multiple times PER MINUTE. The way to deal with it is simple: you NEVER, under ANY CIRCUMSTANCE, stash, revert, overwrite, or otherwise disturb in ANY way the work of other agents. Just treat those changes identically to changes that you yourself made. Just fool yourself into thinking YOU made the changes and simply don't recall it for some reason.
