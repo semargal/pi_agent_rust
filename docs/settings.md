@@ -996,10 +996,23 @@ They remain outside project recall, reflection, and startup memory.
   capped at 16 KiB; when entries must be dropped, the final array element is
   `{"truncated": true, "omittedResults": N}`. Default `false` keeps the tool
   output byte-identical to previous releases.
+- `subagent_timeout_secs` (integer): Default `900` (15 minutes). Aliases:
+  `subagentTimeoutSecs`, `subagentTimeoutSeconds`. The time limit of one
+  `subagent` request, in whole seconds from 1 to 86400. The queue, all children
+  and all retries share it. The first of these that is set wins:
+  1. the SDK timeout (`with_timeout`)
+  2. the `PI_SUBAGENT_TIMEOUT_SECS` environment variable
+  3. this setting
+  4. the default
+
+  The model's `timeoutSeconds` can only shorten the limit. The deadline of a
+  parent agent still caps it. When this setting supplies the limit and is out of
+  range, the request fails before launch with `PI_SUBAGENT_INVALID_TIMEOUT`.
 
 ```json
 {
-  "subagent_structured_results": true
+  "subagent_structured_results": true,
+  "subagent_timeout_secs": 7200
 }
 ```
 

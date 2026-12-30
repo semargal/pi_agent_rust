@@ -25,7 +25,7 @@ pub(super) struct Deadline {
 fn invalid_timeout() -> Error {
     Error::tool(
         "subagent",
-        "PI_SUBAGENT_INVALID_TIMEOUT: timeoutSeconds and PI_SUBAGENT_TIMEOUT_SECS must be integers from 1 to 86400; an SDK timeout must be between 1 ms and 24 hours",
+        "PI_SUBAGENT_INVALID_TIMEOUT: timeoutSeconds and PI_SUBAGENT_TIMEOUT_SECS must be integers from 1 to 86400; an SDK timeout must be between 1 ms and 24 hours; the subagent_timeout_secs setting must be from 1 to 86400",
     )
 }
 
@@ -50,25 +50,50 @@ fn seconds(value: u64) -> Result<Duration> {
     Ok(Duration::from_secs(value))
 }
 
+/// Pure, so that tests do not change the process environment.
+fn host_limit(
+    sdk_timeout: Option<Duration>,
+    environment: Option<&str>,
+    setting_seconds: Option<u64>,
+) -> Result<Duration> {
+    match (sdk_timeout, environment) {
+        (Some(timeout), _) => Ok(timeout),
+        (None, Some(raw)) => parse_seconds(raw),
+        (None, None) => setting_seconds.map_or(Ok(DEFAULT_TIMEOUT), seconds),
+    }
+}
+
 impl Deadline {
     pub(super) fn earlier(self, other: Self) -> Self {
         if self.at <= other.at { self } else { other }
     }
 
-    /// Explicit SDK policy beats the environment policy. A model request may
-    /// shorten that host policy, never lengthen it; inheritance is always a cap.
+    /// For callers that have no settings to apply.
     pub(super) fn for_request(
         host_timeout: Option<Duration>,
         requested_seconds: Option<u64>,
     ) -> Result<Self> {
-        let host = match host_timeout {
-            Some(timeout) => timeout,
+        Self::for_request_with_setting(host_timeout, None, requested_seconds)
+    }
+
+    /// Explicit SDK policy beats the environment policy, which beats the
+    /// setting. A model request may shorten that host policy, never lengthen
+    /// it; inheritance is always a cap.
+    pub(super) fn for_request_with_setting(
+        host_timeout: Option<Duration>,
+        setting_seconds: Option<u64>,
+        requested_seconds: Option<u64>,
+    ) -> Result<Self> {
+        // An SDK host must not fail because of an environment it overrides.
+        let environment = match host_timeout {
+            Some(_) => None,
             None => match std::env::var(TIMEOUT_ENV) {
-                Ok(raw) => parse_seconds(&raw)?,
-                Err(std::env::VarError::NotPresent) => DEFAULT_TIMEOUT,
+                Ok(raw) => Some(raw),
+                Err(std::env::VarError::NotPresent) => None,
                 Err(std::env::VarError::NotUnicode(_)) => return Err(invalid_timeout()),
             },
         };
+        let host = host_limit(host_timeout, environment.as_deref(), setting_seconds)?;
         let inherited = match std::env::var(DEADLINE_ENV) {
             Ok(raw) => {
                 if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -253,6 +278,41 @@ mod tests {
             assert!(Deadline::at(limit, None, None, Instant::now(), wall()).is_err());
         }
         assert!(Deadline::at(DEFAULT_TIMEOUT, Some(0), None, Instant::now(), wall()).is_err());
+    }
+
+    #[test]
+    fn the_setting_replaces_the_default_limit() {
+        for (setting, expected) in [
+            (Some(7200), Duration::from_hours(2)),
+            (Some(60), Duration::from_mins(1)),
+            (None, Duration::from_mins(15)),
+        ] {
+            assert_eq!(host_limit(None, None, setting).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_setting() {
+        assert_eq!(
+            host_limit(None, Some("600"), Some(7200)).unwrap(),
+            Duration::from_mins(10)
+        );
+        let sdk = Duration::from_secs(5);
+        assert_eq!(host_limit(Some(sdk), Some("600"), Some(7200)).unwrap(), sdk);
+    }
+
+    #[test]
+    fn a_timeout_setting_outside_the_range_is_an_error() {
+        for setting in [0, 86_401] {
+            let error = host_limit(None, None, Some(setting))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("PI_SUBAGENT_INVALID_TIMEOUT"));
+            assert!(error.contains("subagent_timeout_secs"));
+        }
+        for setting in [1, 86_400] {
+            assert!(host_limit(None, None, Some(setting)).is_ok());
+        }
     }
 
     #[test]

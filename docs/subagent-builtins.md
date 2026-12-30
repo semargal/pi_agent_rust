@@ -313,7 +313,8 @@ their closed handle is evicted. Existing filesystem effects are not rolled back.
 - Each worker admits at most 32 turns, with at most 64 KiB of task text per turn.
 - One original lifetime deadline covers startup, execution, idle time and every
   queued follow-up. The host limit defaults to 900 seconds; `timeoutSeconds` can
-  shorten it. Sending another task never renews the deadline.
+  shorten it. The `subagent_timeout_secs` setting raises the host limit. Sending
+  another task never renews the deadline.
 - Workers share the global eight-job capacity with shell and other native jobs.
   Close idle workers to release their slots.
 - Each turn retains at most 128 KiB of encoded native output. A worker retains
@@ -649,7 +650,8 @@ runtime's error result rather than a successful aggregate manifest.
   without changing the native pool's total lifetime capacity.
 - One original deadline covers discovery, startup, queueing, execution and idle
   time. The host limit defaults to 900 seconds; `timeoutSeconds` may shorten it.
-  Push, finish and observation waits never renew the deadline.
+  The `subagent_timeout_secs` setting raises the host limit. Push, finish and
+  observation waits never renew the deadline.
 - Children use the definition, model selection, tools and working directory
   captured at startup. Pools support Unix and Windows with `isolation: "none"`
   or `"worktree"`; isolated members preserve their worktrees with keep-only

@@ -325,7 +325,11 @@ impl SubagentTool {
     }
 
     fn request_deadline(&self, requested_seconds: Option<u64>) -> Result<Deadline> {
-        Deadline::for_request(self.timeout, requested_seconds)
+        let setting = self
+            .model_config
+            .as_ref()
+            .and_then(|config| config.subagent_timeout_secs);
+        Deadline::for_request_with_setting(self.timeout, setting, requested_seconds)
             .map(|deadline| self.cap_deadline(deadline))
     }
 
@@ -498,7 +502,8 @@ impl SubagentTool {
 
     /// Set the host's request-wide execution ceiling (1 ms through 24 hours).
     /// Without this override, `PI_SUBAGENT_TIMEOUT_SECS` supplies the ceiling,
-    /// defaulting to 900 seconds. A model's `timeoutSeconds` can only shorten it.
+    /// then the `subagent_timeout_secs` setting of [`Self::with_model_config`],
+    /// then 900 seconds. A model's `timeoutSeconds` can only shorten it.
     /// Invalid limits are rejected before launch. Inherited parent deadlines
     /// remain an upper bound even when this explicit SDK policy is supplied.
     #[must_use]
@@ -2289,6 +2294,22 @@ mod tests {
                 AgentSource::BuiltIn
             ));
         }
+    }
+
+    #[test]
+    fn the_tool_reads_the_timeout_setting() {
+        let config = Config {
+            subagent_timeout_secs: Some(7200),
+            ..Config::default()
+        };
+        let tool =
+            SubagentTool::with_paths(PathBuf::from("."), PathBuf::from("."), PathBuf::from("pi"))
+                .with_model_config(Some(config));
+        let remaining = tool.request_deadline(None).expect("setting").remaining();
+        assert!(remaining > deadline::DEFAULT_TIMEOUT, "{remaining:?}");
+        assert!(remaining <= Duration::from_hours(2), "{remaining:?}");
+        let shortened = tool.request_deadline(Some(60)).expect("request");
+        assert!(shortened.remaining() <= Duration::from_mins(1));
     }
 
     #[test]

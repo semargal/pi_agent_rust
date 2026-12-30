@@ -256,6 +256,12 @@ pub struct Config {
     #[serde(alias = "subagentStructuredResults")]
     pub subagent_structured_results: Option<bool>,
 
+    /// Time limit of one `subagent` request, in whole seconds from 1 to 86400.
+    /// Unset means 15 minutes. An SDK timeout and `PI_SUBAGENT_TIMEOUT_SECS`
+    /// win over this setting.
+    #[serde(alias = "subagentTimeoutSecs", alias = "subagentTimeoutSeconds")]
+    pub subagent_timeout_secs: Option<u64>,
+
     // Images
     pub images: Option<ImageSettings>,
 
@@ -1288,6 +1294,7 @@ impl Config {
             subagent_structured_results: other
                 .subagent_structured_results
                 .or(base.subagent_structured_results),
+            subagent_timeout_secs: other.subagent_timeout_secs.or(base.subagent_timeout_secs),
 
             // Images
             images: merge_images(base.images, other.images),
@@ -3180,6 +3187,32 @@ mod tests {
             Config::default(),
         );
         assert_eq!(off_then_unset.prompt_suggestions, Some(false));
+    }
+
+    #[test]
+    fn subagent_timeout_setting_reads_every_name() {
+        for name in [
+            "subagent_timeout_secs",
+            "subagentTimeoutSecs",
+            "subagentTimeoutSeconds",
+        ] {
+            let source = format!(r#"{{"{name}":7200}}"#);
+            let config: Config = serde_json::from_str(&source).expect(name);
+            assert_eq!(config.subagent_timeout_secs, Some(7200), "{name}");
+        }
+        let unset: Config = serde_json::from_str("{}").expect("empty");
+        assert_eq!(unset.subagent_timeout_secs, None);
+    }
+
+    #[test]
+    fn a_project_subagent_timeout_wins_on_merge() {
+        let base: Config = serde_json::from_str(r#"{"subagent_timeout_secs":900}"#).expect("base");
+        let other: Config =
+            serde_json::from_str(r#"{"subagent_timeout_secs":7200}"#).expect("other");
+        let replaced = Config::merge(base.clone(), other);
+        assert_eq!(replaced.subagent_timeout_secs, Some(7200));
+        let kept = Config::merge(base, Config::default());
+        assert_eq!(kept.subagent_timeout_secs, Some(900));
     }
 
     #[test]
