@@ -16,6 +16,18 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **The completion menu works while rpi works.**
+  `/` and `@` open the menu during an answer, a tool, a compaction, `!cmd` and a reload. Enter with a row selected takes it and sends nothing; Enter without a row sends as before. Escape closes the menu first, and the next Escape stops the agent.
+
+- **More in the completion menu.**
+  `/provider`, `/context`, `/skills`, `/tools`, `/status` and the other commands of the default UI are listed; the classic UI still lists only what it runs. The first `@` opens its list as soon as the files are loaded. `/theme`, `/thinking`, `/provider` and `/compact` offer their values.
+
+- **A skill folder that cannot be read gives a warning.**
+  The warning shows at the start. A broken link in a skills folder gives none.
+
+- **Waiting messages say what happens.**
+  A message sent during an answer shows `(queued, next step)` for Enter and `(queued, after answer)` for Alt+Enter, not `(steer)` and `(follow-up)`. Settings, RPC and API names stay.
+
 - **Choose the provider with `/provider`.**
   The list shows every provider with models. Enter opens its models; the chosen one is the new default. The Claude subscription provider is in the list also when it is off: Enter turns it on, or says what is missing.
 

@@ -807,7 +807,7 @@ impl PiFtuiModel {
                 self.input.set_text("");
                 self.autocomplete.close();
                 self.scroll_from_tail = 0;
-                let lane = if follow_up { "follow-up" } else { "steer" };
+                let lane = super::queue_label(follow_up);
                 self.push_entry(EntryRole::User, format!("({lane}) {source}"));
             }
             Err(error) => self.push_entry(EntryRole::Error, error.to_string()),

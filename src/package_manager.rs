@@ -86,12 +86,21 @@ pub struct ResolvedResource {
     pub metadata: PathMetadata,
 }
 
+/// A skill folder the walk could not read; its skills are missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableFolder {
+    pub path: PathBuf,
+    /// What to tell the user, whole.
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedPaths {
     pub extensions: Vec<ResolvedResource>,
     pub skills: Vec<ResolvedResource>,
     pub prompts: Vec<ResolvedResource>,
     pub themes: Vec<ResolvedResource>,
+    pub unreadable_skill_folders: Vec<UnreadableFolder>,
 }
 
 /// Explicit roots for resource resolution (settings + auto-discovery base dirs).
@@ -1879,6 +1888,7 @@ struct ResourceAccumulator {
     skills: ResourceList,
     prompts: ResourceList,
     themes: ResourceList,
+    unreadable_skill_folders: Vec<UnreadableFolder>,
 }
 
 impl ResourceAccumulator {
@@ -1911,6 +1921,7 @@ impl ResourceAccumulator {
             skills: self.skills.items,
             prompts: self.prompts.items,
             themes: self.themes.items,
+            unreadable_skill_folders: self.unreadable_skill_folders,
         }
     }
 }
@@ -2311,6 +2322,11 @@ impl PackageManager {
             for path in cache.collect(&dir, include_root_files) {
                 let enabled = is_enabled_by_overrides(&path, overrides, base_dir);
                 accumulator.skills.add(path, &metadata, enabled);
+            }
+        }
+        for folder in cache.unreadable {
+            if !accumulator.unreadable_skill_folders.contains(&folder) {
+                accumulator.unreadable_skill_folders.push(folder);
             }
         }
     }
@@ -3197,6 +3213,7 @@ fn order_project_universal_skills(skills: &mut [ResolvedResource], roots: &[Path
 #[derive(Default)]
 struct SkillEntryCache {
     relative_paths: std::collections::HashMap<(PathBuf, bool), Vec<PathBuf>>,
+    unreadable: Vec<UnreadableFolder>,
 }
 
 impl SkillEntryCache {
@@ -3205,7 +3222,10 @@ impl SkillEntryCache {
             .relative_paths
             .entry((canonical_identity_path(dir), include_root_files))
             .or_insert_with(|| {
-                collect_skill_entries_with_parent_ignores(dir, false, include_root_files)
+                let (entries, unreadable) =
+                    collect_skill_entries_with_parent_ignores(dir, false, include_root_files);
+                self.unreadable.extend(unreadable);
+                entries
                     .into_iter()
                     .map(|path| path.strip_prefix(dir).unwrap_or(&path).to_path_buf())
                     .collect()
@@ -3215,20 +3235,21 @@ impl SkillEntryCache {
 }
 
 fn collect_skill_entries(dir: &Path) -> Vec<PathBuf> {
-    collect_skill_entries_with_parent_ignores(dir, true, true)
+    collect_skill_entries_with_parent_ignores(dir, true, true).0
 }
 
 fn collect_skill_entries_with_parent_ignores(
     dir: &Path,
     inherit_parent_ignores: bool,
     include_root_files: bool,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Vec<UnreadableFolder>) {
     if !dir.exists() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let visited_dirs = std::sync::Mutex::new(std::collections::HashSet::new());
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     let mut seen_files = std::collections::HashSet::new();
 
     let mut builder = ignore::WalkBuilder::new(dir);
@@ -3258,8 +3279,25 @@ fn collect_skill_entries_with_parent_ignores(
                 .insert(canonical_dir)
         });
 
-    for entry in builder.build().filter_map(std::result::Result::ok) {
+    // The folders of the branch being walked, by depth.
+    let mut open_dirs: Vec<PathBuf> = Vec::new();
+    for entry in builder.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                for folder in unreadable_folders(&err, &open_dirs, dir) {
+                    if !unreadable.contains(&folder) {
+                        unreadable.push(folder);
+                    }
+                }
+                continue;
+            }
+        };
         let path = entry.path();
+        if path.is_dir() {
+            open_dirs.truncate(entry.depth());
+            open_dirs.push(path.to_path_buf());
+        }
         if !path.is_file() {
             continue;
         }
@@ -3282,7 +3320,75 @@ fn collect_skill_entries_with_parent_ignores(
     }
 
     out.sort();
-    out
+    (out, unreadable)
+}
+
+/// The folders a walk error is about. A broken link is harmless: no folder.
+fn unreadable_folders(
+    err: &ignore::Error,
+    open_dirs: &[PathBuf],
+    root: &Path,
+) -> Vec<UnreadableFolder> {
+    let Some(io) = err.io_error() else {
+        return Vec::new();
+    };
+    if io.kind() == std::io::ErrorKind::NotFound {
+        return Vec::new();
+    }
+    if let Some(path) = walk_error_path(err) {
+        return vec![UnreadableFolder {
+            path,
+            message: format!("cannot read skill folder: {io}"),
+        }];
+    }
+    // The walk names no path for a folder it cannot list: ask its parent.
+    let parent = walk_error_depth(err)
+        .and_then(|depth| open_dirs.get(depth.checked_sub(1)?))
+        .or_else(|| open_dirs.last())
+        .map_or(root, PathBuf::as_path);
+    let children = unlistable_children(parent);
+    if !children.is_empty() {
+        return children;
+    }
+    // Every child lists fine, so a folder above the links is the one that fails.
+    vec![UnreadableFolder {
+        path: parent.to_path_buf(),
+        message: format!("skill links skipped: a folder above them cannot be listed: {io}"),
+    }]
+}
+
+fn unlistable_children(parent: &Path) -> Vec<UnreadableFolder> {
+    let Ok(children) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    children
+        .flatten()
+        .map(|child| child.path())
+        .filter(|path| path.is_dir())
+        .filter_map(|path| match fs::read_dir(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Some(UnreadableFolder {
+                path,
+                message: format!("cannot read skill folder: {err}"),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn walk_error_path(err: &ignore::Error) -> Option<PathBuf> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path.clone()),
+        ignore::Error::WithDepth { err, .. } => walk_error_path(err),
+        _ => None,
+    }
+}
+
+fn walk_error_depth(err: &ignore::Error) -> Option<usize> {
+    match err {
+        ignore::Error::WithDepth { depth, .. } => Some(*depth),
+        ignore::Error::WithPath { err, .. } => walk_error_depth(err),
+        _ => None,
+    }
 }
 
 fn collect_auto_prompt_entries(dir: &Path) -> Vec<PathBuf> {

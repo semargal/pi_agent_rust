@@ -7922,6 +7922,7 @@ fn collect_config_packages_from_entries(
         skills,
         prompts,
         themes,
+        ..
     }) = resolved_paths
     {
         merge_resolved_resources(

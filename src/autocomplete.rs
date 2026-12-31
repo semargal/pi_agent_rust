@@ -104,6 +104,10 @@ pub struct AutocompleteProvider {
     catalog: AutocompleteCatalog,
     file_cache: FileCache,
     max_items: usize,
+    /// Offer the commands only the FrankenTUI runs.
+    ui_commands: bool,
+    /// Values the UI knows at run time, by command (`/theme`, `/provider`).
+    argument_values: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl AutocompleteProvider {
@@ -116,6 +120,8 @@ impl AutocompleteProvider {
             catalog,
             file_cache: FileCache::new(),
             max_items: 50,
+            ui_commands: false,
+            argument_values: std::collections::BTreeMap::new(),
         }
     }
 
@@ -129,6 +135,14 @@ impl AutocompleteProvider {
         self.catalog = catalog;
     }
 
+    pub const fn set_ui_commands(&mut self, enabled: bool) {
+        self.ui_commands = enabled;
+    }
+
+    pub fn set_argument_values(&mut self, command: &str, values: Vec<String>) {
+        self.argument_values.insert(command.to_string(), values);
+    }
+
     pub fn set_cwd(&mut self, cwd: PathBuf) {
         self.cwd = cwd;
         self.file_cache.invalidate();
@@ -140,6 +154,16 @@ impl AutocompleteProvider {
 
     pub fn set_max_items(&mut self, max_items: usize) {
         self.max_items = max_items.max(1);
+    }
+
+    /// Whether the file list for `@` is still loading.
+    pub const fn files_loading(&self) -> bool {
+        self.file_cache.updating
+    }
+
+    /// Take the file list when its thread has finished. `true` when it did.
+    pub fn poll_files(&mut self) -> bool {
+        self.file_cache.poll()
     }
 
     pub fn refresh_background(&mut self) {
@@ -166,6 +190,9 @@ impl AutocompleteProvider {
         }
         if let Some(token) = template_argument_token(text, cursor) {
             return self.suggest_template_argument(&token);
+        }
+        if let Some((command, token)) = value_argument_token(text, cursor) {
+            return self.suggest_value_argument(command, &token);
         }
         let segment = token_at_cursor(text, cursor);
 
@@ -279,7 +306,12 @@ impl AutocompleteProvider {
         let mut items = Vec::new();
 
         // Built-in slash commands.
-        for cmd in builtin_slash_commands() {
+        let ui_only = if self.ui_commands {
+            ui_only_slash_commands()
+        } else {
+            &[]
+        };
+        for cmd in builtin_slash_commands().iter().chain(ui_only) {
             if let Some((is_prefix, score)) = fuzzy_match_score(cmd.name, query) {
                 let label = format!("/{}", cmd.name);
                 items.push(ScoredItem {
@@ -544,6 +576,54 @@ impl AutocompleteProvider {
         }
     }
 
+    /// The values of `command`, for the argument under the cursor.
+    fn suggest_value_argument(
+        &self,
+        command: &str,
+        token: &TokenAtCursor<'_>,
+    ) -> AutocompleteResponse {
+        let query = token.text.trim();
+        let values: Vec<String> = match command {
+            "/thinking" => THINKING_LEVELS.iter().map(ToString::to_string).collect(),
+            "/compact" => COMPACT_MODES.iter().map(ToString::to_string).collect(),
+            _ => self
+                .argument_values
+                .get(command)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let mut items = values
+            .into_iter()
+            .filter_map(|value| {
+                let (is_prefix, score) = fuzzy_match_score(&value, query)?;
+                Some(ScoredItem {
+                    is_prefix,
+                    score,
+                    kind_rank: kind_rank(AutocompleteItemKind::SlashCommand),
+                    label: value.clone(),
+                    item: AutocompleteItem {
+                        kind: AutocompleteItemKind::SlashCommand,
+                        label: value.clone(),
+                        insert: value,
+                        description: None,
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+
+        sort_scored_items(&mut items);
+        let items = items
+            .into_iter()
+            .take(self.max_items)
+            .map(|s| s.item)
+            .collect();
+
+        AutocompleteResponse {
+            replace: token.range.clone(),
+            items,
+        }
+    }
+
     fn suggest_template_argument(&self, token: &TokenAtCursor<'_>) -> AutocompleteResponse {
         let query = token.text.trim();
         let mut items = self
@@ -665,21 +745,28 @@ impl FileCache {
         self.updating = false;
     }
 
-    fn refresh_if_needed(&mut self, cwd: &Path, extra_roots: &[PathBuf]) {
-        // Poll for completed updates
-        if let Some(rx) = &self.update_rx {
-            match rx.try_recv() {
-                Ok(files) => {
-                    self.files = files;
-                    self.updating = false;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.updating = false;
-                    self.update_rx = None;
-                }
+    /// Take a finished list from the loader thread. `true` when one arrived.
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.update_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(files) => {
+                self.files = files;
+                self.updating = false;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.updating = false;
+                self.update_rx = None;
+                false
             }
         }
+    }
+
+    fn refresh_if_needed(&mut self, cwd: &Path, extra_roots: &[PathBuf]) {
+        self.poll();
 
         let now = Instant::now();
         let is_fresh = self
@@ -1048,6 +1135,107 @@ const fn builtin_slash_commands() -> &'static [BuiltinSlashCommand] {
     ]
 }
 
+/// Commands only the FrankenTUI routing runs. The classic UI cannot run
+/// them, so its menu leaves them out.
+// A flat data table, like the one above.
+#[allow(clippy::too_many_lines)]
+const fn ui_only_slash_commands() -> &'static [BuiltinSlashCommand] {
+    &[
+        BuiltinSlashCommand {
+            name: "branch",
+            description: "Pick a message to branch from",
+        },
+        BuiltinSlashCommand {
+            name: "context",
+            description: "Show what the model sees now",
+        },
+        BuiltinSlashCommand {
+            name: "delete",
+            description: "Delete this session (type /delete yes)",
+        },
+        BuiltinSlashCommand {
+            name: "dirs",
+            description: "Show the directories in use",
+        },
+        BuiltinSlashCommand {
+            name: "dump",
+            description: "Dump the conversation as text",
+        },
+        BuiltinSlashCommand {
+            name: "extensions",
+            description: "List loaded extensions",
+        },
+        BuiltinSlashCommand {
+            name: "jobs",
+            description: "List background jobs",
+        },
+        BuiltinSlashCommand {
+            name: "open",
+            description: "Open the last link in the browser",
+        },
+        BuiltinSlashCommand {
+            name: "pin",
+            description: "Pin or unpin this session in /resume",
+        },
+        BuiltinSlashCommand {
+            name: "plan-review",
+            description: "Open the review of the latest plan",
+        },
+        BuiltinSlashCommand {
+            name: "provider",
+            description: "Choose where the models come from",
+        },
+        BuiltinSlashCommand {
+            name: "queue",
+            description: "Queue a message for after the answer",
+        },
+        BuiltinSlashCommand {
+            name: "reload-plugins",
+            description: "Reload resources from disk",
+        },
+        BuiltinSlashCommand {
+            name: "rename",
+            description: "Set session display name",
+        },
+        BuiltinSlashCommand {
+            name: "restart",
+            description: "Restart rpi",
+        },
+        BuiltinSlashCommand {
+            name: "shake",
+            description: "Compact by dropping old tool output",
+        },
+        BuiltinSlashCommand {
+            name: "skillful",
+            description: "List skills in the system prompt, or not",
+        },
+        BuiltinSlashCommand {
+            name: "skills",
+            description: "List loaded skills",
+        },
+        BuiltinSlashCommand {
+            name: "stats",
+            description: "Show session statistics",
+        },
+        BuiltinSlashCommand {
+            name: "status",
+            description: "Show loaded extensions and status",
+        },
+        BuiltinSlashCommand {
+            name: "switch",
+            description: "Switch the model",
+        },
+        BuiltinSlashCommand {
+            name: "todo",
+            description: "Show the todo list",
+        },
+        BuiltinSlashCommand {
+            name: "tools",
+            description: "List the tools the agent can call",
+        },
+    ]
+}
+
 const fn kind_rank(kind: AutocompleteItemKind) -> u8 {
     match kind {
         AutocompleteItemKind::SlashCommand => 0,
@@ -1297,6 +1485,23 @@ fn auth_provider_argument_token(text: &str, cursor: usize) -> Option<TokenAtCurs
 
 fn template_argument_token(text: &str, cursor: usize) -> Option<TokenAtCursor<'_>> {
     slash_first_argument_token(text, cursor, &["/template"])
+}
+
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const COMPACT_MODES: [&str; 2] = ["shake", "aggressive"];
+
+/// Commands that take one value from a list, with the spellings that run them.
+const VALUE_COMMANDS: [(&str, &[&str]); 4] = [
+    ("/theme", &["/theme"]),
+    ("/thinking", &["/thinking", "/think", "/effort"]),
+    ("/provider", &["/provider"]),
+    ("/compact", &["/compact"]),
+];
+
+fn value_argument_token(text: &str, cursor: usize) -> Option<(&'static str, TokenAtCursor<'_>)> {
+    VALUE_COMMANDS.iter().find_map(|(command, spellings)| {
+        slash_first_argument_token(text, cursor, spellings).map(|token| (*command, token))
+    })
 }
 
 fn should_prefer_absolute_path_completion(
@@ -2436,6 +2641,44 @@ mod tests {
             }
         }
         assert!(dead.is_empty(), "offered but the parser rejects: {dead:?}");
+    }
+
+    #[test]
+    fn every_ui_only_command_has_a_menu_row_and_only_those() {
+        let rows: Vec<_> = ui_only_slash_commands().iter().map(|c| c.name).collect();
+        for name in crate::slash_commands::UI_ONLY_COMMANDS {
+            assert!(
+                rows.contains(name),
+                "/{name} is missing from the menu table"
+            );
+        }
+        for name in &rows {
+            assert!(
+                crate::slash_commands::UI_ONLY_COMMANDS.contains(name),
+                "/{name} is not a UI-only command"
+            );
+            assert!(
+                !builtin_slash_commands().iter().any(|c| c.name == *name),
+                "/{name} is in both tables"
+            );
+        }
+    }
+
+    #[test]
+    fn the_classic_menu_leaves_out_commands_it_cannot_run() {
+        let mut classic =
+            AutocompleteProvider::new(PathBuf::from("."), AutocompleteCatalog::default());
+        let mut ui = AutocompleteProvider::new(PathBuf::from("."), AutocompleteCatalog::default());
+        ui.set_ui_commands(true);
+        let offers = |provider: &mut AutocompleteProvider| {
+            provider
+                .suggest("/prov", 5)
+                .items
+                .iter()
+                .any(|item| item.insert == "/provider")
+        };
+        assert!(!offers(&mut classic));
+        assert!(offers(&mut ui));
     }
 
     #[test]

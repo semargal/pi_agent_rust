@@ -299,6 +299,7 @@ impl ExtensionResourcePaths {
 pub struct ResourceLoader {
     skills: Vec<Skill>,
     skill_diagnostics: Vec<ResourceDiagnostic>,
+    unreadable_skill_folders: Vec<crate::package_manager::UnreadableFolder>,
     prompts: Vec<PromptTemplate>,
     prompt_diagnostics: Vec<ResourceDiagnostic>,
     themes: Vec<ThemeResource>,
@@ -312,6 +313,7 @@ impl ResourceLoader {
         Self {
             skills: Vec::new(),
             skill_diagnostics: Vec::new(),
+            unreadable_skill_folders: Vec::new(),
             prompts: Vec::new(),
             prompt_diagnostics: Vec::new(),
             themes: Vec::new(),
@@ -402,6 +404,7 @@ impl ResourceLoader {
         // - project directories outrank global directories, which outrank installed packages
         // - `--no-skills` / `--no-prompt-templates` / `--no-themes` only disable configured
         //   resources; explicit CLI paths and CLI `-e` resources still participate
+        let unreadable_skill_folders = resolved.unreadable_skill_folders.clone();
         let skill_paths = merge_resource_paths(
             &explicit_skill_paths,
             cli_extensions.skills,
@@ -473,12 +476,17 @@ impl ResourceLoader {
                 themes_handle.join(),
             )
         });
-        let skills_result = skills_join.map_err(|payload| {
+        let mut skills_result = skills_join.map_err(|payload| {
             Error::config(format!(
                 "Skills loader thread panicked: {}",
                 panic_payload_message(payload)
             ))
         })?;
+        skills_result
+            .diagnostics
+            .extend(unreadable_folder_diagnostics(
+                unreadable_skill_folders.clone(),
+            ));
         let prompts_result = prompts_join.map_err(|payload| {
             Error::config(format!(
                 "Prompt loader thread panicked: {}",
@@ -526,6 +534,7 @@ impl ResourceLoader {
         Ok(Self {
             skills: skills_result.skills,
             skill_diagnostics: skills_result.diagnostics,
+            unreadable_skill_folders,
             prompts,
             prompt_diagnostics,
             themes,
@@ -667,6 +676,11 @@ impl ResourceLoader {
 
     pub fn skill_diagnostics(&self) -> &[ResourceDiagnostic] {
         &self.skill_diagnostics
+    }
+
+    /// Skill folders the discovery walk could not read.
+    pub fn unreadable_skill_folders(&self) -> &[crate::package_manager::UnreadableFolder] {
+        &self.unreadable_skill_folders
     }
 
     pub fn prompt_diagnostics(&self) -> &[ResourceDiagnostic] {
@@ -1065,6 +1079,18 @@ pub(crate) fn default_skill_dirs(
         roots.push((home.join(".agents").join("skills"), "user"));
     }
     roots
+}
+
+/// Warnings for skill folders the walk could not read, so their skills do not vanish unseen.
+fn unreadable_folder_diagnostics(
+    folders: Vec<crate::package_manager::UnreadableFolder>,
+) -> impl Iterator<Item = ResourceDiagnostic> {
+    folders.into_iter().map(|folder| ResourceDiagnostic {
+        kind: DiagnosticKind::Warning,
+        message: folder.message,
+        path: folder.path,
+        collision: None,
+    })
 }
 
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
@@ -4550,6 +4576,139 @@ still frontmatter",
                         .all(|d| d.kind == DiagnosticKind::Collision)
                 );
             }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_skill_folder_that_cannot_be_read_gives_one_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        run_async(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let cwd = temp.path().join("workspace");
+            let agent_dir = temp.path().join("agent");
+            let skills = agent_dir.join("skills");
+            fs::create_dir_all(&skills).expect("create skills");
+            fs::create_dir_all(&cwd).expect("create cwd");
+            let locked = temp.path().join("locked");
+            fs::create_dir_all(&locked).expect("create locked");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            // Root reads every folder: nothing to test then.
+            if fs::read_dir(&locked).is_ok() {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+                return;
+            }
+            std::os::unix::fs::symlink(&locked, skills.join("linked")).expect("link locked");
+            // A broken link is harmless and gets no warning.
+            std::os::unix::fs::symlink(temp.path().join("missing"), skills.join("broken"))
+                .expect("link missing");
+            let roots = ResolveRoots {
+                global_settings_path: agent_dir.join("settings.json"),
+                project_settings_path: cwd.join(".pi/settings.json"),
+                global_base_dir: agent_dir,
+                project_base_dir: cwd.join(".pi"),
+                project_settings_enabled: true,
+                home_dir: None,
+            };
+            let cli = ResourceCliOptions {
+                no_skills: false,
+                no_prompt_templates: true,
+                no_extensions: true,
+                no_themes: true,
+                skill_paths: Vec::new(),
+                prompt_paths: Vec::new(),
+                extension_paths: Vec::new(),
+                theme_paths: Vec::new(),
+            };
+            let loader = ResourceLoader::load_with_roots(
+                &PackageManager::new(cwd.clone()),
+                &cwd,
+                &Config::default(),
+                &cli,
+                &roots,
+            )
+            .await
+            .expect("load resources");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+
+            let warnings: Vec<_> = loader
+                .skill_diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Warning)
+                .collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].path, skills.join("linked"));
+            assert!(warnings[0].message.contains("cannot read"), "{warnings:?}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_skill_link_below_an_unlistable_parent_gives_one_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        run_async(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let cwd = temp.path().join("workspace");
+            let closed = temp.path().join("closed");
+            let agent_dir = closed.join("agent");
+            let skills = agent_dir.join("skills");
+            fs::create_dir_all(&skills).expect("create skills");
+            fs::create_dir_all(&cwd).expect("create cwd");
+            for name in ["real-skill", "other-skill"] {
+                let dir = temp.path().join(name);
+                fs::create_dir_all(&dir).expect("create skill");
+                fs::write(
+                    dir.join("SKILL.md"),
+                    format!("---\nname: {name}\ndescription: A linked skill\n---\nBody"),
+                )
+                .expect("write skill");
+                std::os::unix::fs::symlink(&dir, skills.join(name)).expect("link skill");
+            }
+            // Enter yes, list no.
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).expect("close");
+            if fs::read_dir(&closed).is_ok() {
+                fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("open");
+                return;
+            }
+            let roots = ResolveRoots {
+                global_settings_path: agent_dir.join("settings.json"),
+                project_settings_path: cwd.join(".pi/settings.json"),
+                global_base_dir: agent_dir,
+                project_base_dir: cwd.join(".pi"),
+                project_settings_enabled: true,
+                home_dir: None,
+            };
+            let cli = ResourceCliOptions {
+                no_skills: false,
+                no_prompt_templates: true,
+                no_extensions: true,
+                no_themes: true,
+                skill_paths: Vec::new(),
+                prompt_paths: Vec::new(),
+                extension_paths: Vec::new(),
+                theme_paths: Vec::new(),
+            };
+            let loader = ResourceLoader::load_with_roots(
+                &PackageManager::new(cwd.clone()),
+                &cwd,
+                &Config::default(),
+                &cli,
+                &roots,
+            )
+            .await;
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("open");
+            let loader = loader.expect("load resources");
+
+            let warnings: Vec<_> = loader
+                .skill_diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Warning)
+                .collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].path, skills);
+            assert!(warnings[0].message.contains("above"), "{warnings:?}");
         });
     }
 

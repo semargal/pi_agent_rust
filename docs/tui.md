@@ -35,6 +35,13 @@ The main area shows the conversation history.
 The input area at the bottom.
 - **Single-line + multi-line editing** (see shortcuts below).
 - **Autocomplete** for `@file` references, `/commands`, and resource names.
+  The menu also opens while the agent works: Up, Down and Tab move or take a row,
+  and Enter with a row selected takes it without sending anything. Enter with no row
+  selected sends or queues the message as usual. Escape closes the menu first; the next
+  Escape stops the agent. A command taken from the menu never runs during the turn.
+  The first `@` shows its list as soon as the file list has loaded. `/theme`, `/thinking`,
+  `/provider` and `/compact` offer their values. The default UI lists its own commands
+  too, such as `/provider`, `/context`, `/skills` and `/status`.
 - Paste and editing behaviors follow the configured keybindings.
 - Pasted images (Ctrl+V) are saved in the `pastes` folder of the config directory.
   At the start, Pi deletes `pi-paste-*.png` files there that are older than 7 days.
@@ -213,9 +220,10 @@ when the `theme` setting is `system`, `auto`, `light/dark` or not set.
 When Pi is busy generating a response or running tools, you can still type.
 
 - **Queue Steering (`Enter`)**: Sends your message as a steering interrupt after
-  the current step completes.
+  the current step completes. The conversation shows it as `(queued, next step)`.
 - **Queue Follow-up (`Alt+Enter`)**: Adds your message to the follow-up queue to
-  be processed when the agent becomes idle.
+  be processed when the agent becomes idle. The conversation shows it as
+  `(queued, after answer)`.
 - **Restore queued messages (`Alt+Up`)**: Pull queued messages back into the
   editor (useful if you queued something by mistake).
 

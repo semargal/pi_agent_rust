@@ -2938,6 +2938,10 @@ pub struct PiFtuiModel {
     autocomplete: AutocompleteState,
     /// Draft replacement generation used to compute the popup's token range.
     autocomplete_generation: u64,
+    /// The `@` token that waits for the file list, while that loads.
+    file_wait: Option<String>,
+    /// A wait began: the heartbeat must run until the list is ready.
+    file_tick_due: bool,
     /// Registered commands from the driver's current session. Routing must
     /// consult this catalog before built-ins, not the filtered popup items.
     extension_commands: Vec<crate::autocomplete::NamedEntry>,
@@ -3184,6 +3188,7 @@ async fn reload_driver_resources(
     match loaded {
         Ok(loader) => {
             *catalog = AutocompleteCatalog::from_resources(&loader);
+            emit_unreadable_skill_folders(loader.unreadable_skill_folders(), agent_tx);
             reloaded = Some(Box::new(loader.clone()));
             *resources = Some(loader);
         }
@@ -3326,6 +3331,22 @@ fn picker_window(selected: usize, len: usize, visible: usize) -> std::ops::Range
 /// An error banner wider than this, or with more than one line, is also
 /// written in full to the conversation (gh #280).
 const BANNER_INLINE_MAX_WIDTH: usize = 72;
+
+/// What the transcript shows for a message queued while the agent works.
+const fn queue_label(follow_up: bool) -> &'static str {
+    if follow_up {
+        "queued, after answer"
+    } else {
+        "queued, next step"
+    }
+}
+
+/// The `@` token that ends right before the cursor, if any.
+fn file_token_before(text: &str, cursor: usize) -> Option<&str> {
+    text.get(..cursor)
+        .and_then(|before| before.rsplit(char::is_whitespace).next())
+        .filter(|token| token.starts_with('@'))
+}
 
 /// Whether an error banner's text needs a full copy in the conversation.
 /// Width-independent so the banner's pointer to that copy never depends on
@@ -3527,9 +3548,12 @@ impl PiFtuiModel {
                     AutocompleteCatalog::default(),
                 );
                 state.max_visible = DEFAULT_COMPLETION_ROWS;
+                state.provider.set_ui_commands(true);
                 state
             },
             autocomplete_generation: 0,
+            file_wait: None,
+            file_tick_due: false,
             extension_commands: Vec::new(),
             extension_command_registry: None,
             submit_tx: None,
@@ -4319,10 +4343,10 @@ impl PiFtuiModel {
         self.error_banner = Some(text);
     }
 
-    /// Whether the editor is in plain prompt-composition mode: idle agent,
-    /// no card or picker owning the keys. Only then may completion open.
+    /// Whether the editor is in plain prompt-composition mode: no card or
+    /// picker owning the keys. Completion never waits for the agent.
     fn completion_allowed(&self) -> bool {
-        self.state == AgentUiState::Ready && self.image_paste_allowed()
+        self.prompt_is_free()
     }
 
     /// Whether the completion popup should capture keys and take rows.
@@ -4384,21 +4408,24 @@ impl PiFtuiModel {
     /// dropdown.
     fn maybe_trigger_autocomplete(&mut self) {
         self.close_stale_autocomplete();
+        self.file_wait = None;
         if !self.completion_allowed() {
             return;
         }
         let text = self.input.text();
         let editor = self.input.editor();
         let cursor = ftui::text::CursorNavigator::new(editor.rope()).to_byte_index(editor.cursor());
-        let file_ref = text
-            .get(..cursor)
-            .and_then(|before| before.rsplit(char::is_whitespace).next())
-            .is_some_and(|token| token.starts_with('@'));
+        let file_ref = file_token_before(&text, cursor).is_some();
         if !file_ref && !text.trim_start().starts_with('/') {
             self.autocomplete.close();
             return;
         }
+        self.refresh_argument_values(&text);
         let response = self.autocomplete.provider.suggest(&text, cursor);
+        if file_ref && response.items.is_empty() && self.autocomplete.provider.files_loading() {
+            self.file_wait = file_token_before(&text, cursor).map(str::to_string);
+            self.file_tick_due = true;
+        }
         // Bare filesystem-path matches are Tab-triggered in the charmed
         // stack; the popup here is for commands and their arguments.
         if response
@@ -4410,6 +4437,38 @@ impl PiFtuiModel {
             return;
         }
         self.autocomplete.open_with(response);
+    }
+
+    /// `/theme` and `/provider` list what this session has now.
+    fn refresh_argument_values(&mut self, text: &str) {
+        let Some(command) = text.split_whitespace().next() else {
+            return;
+        };
+        let values = match command {
+            "/theme" => self.theme_picker_names(),
+            "/provider" => provider_command::provider_ids(&self.available_models),
+            _ => return,
+        };
+        self.autocomplete
+            .provider
+            .set_argument_values(command, values);
+    }
+
+    /// The `@` menu waits for the file list. Open it when the list is ready
+    /// and the draft still ends in the same token.
+    fn reopen_after_file_list(&mut self) {
+        if self.file_wait.is_none() {
+            return;
+        }
+        self.autocomplete.provider.poll_files();
+        if self.autocomplete.provider.files_loading() {
+            return;
+        }
+        let waited = self.file_wait.take();
+        let text = self.input.text();
+        if waited.as_deref() == file_token_before(&text, self.input.cursor_byte()) {
+            self.maybe_trigger_autocomplete();
+        }
     }
 
     /// Splice the accepted suggestion over the token it completes and park
@@ -4524,6 +4583,11 @@ impl PiFtuiModel {
     /// Image attachments belong to the ordinary prompt, never a secret or
     /// a modal answer. Streaming with a live control lane still owns a draft.
     fn image_paste_allowed(&self) -> bool {
+        self.prompt_is_free() && self.compaction_request.is_none() && self.bash_request.is_none()
+    }
+
+    /// The editor holds an ordinary draft: nothing else owns the keys.
+    fn prompt_is_free(&self) -> bool {
         self.input_active()
             && !self.browser_panel_open()
             && self.active_ask.is_none()
@@ -4535,9 +4599,7 @@ impl PiFtuiModel {
             && !self.settings_pending
             && !self.suspending
             && !self.handoff_in_progress()
-            && self.compaction_request.is_none()
             && self.mcp_auth_request.is_none()
-            && self.bash_request.is_none()
     }
 
     /// Invalidation is permanent: returning from a modal to identical text
@@ -6405,8 +6467,7 @@ impl PiFtuiModel {
         };
         match queued {
             Ok(_) => {
-                let label = if follow_up { "follow-up" } else { "steer" };
-                let mut transcript_content = format!("({label}) {clean}");
+                let mut transcript_content = format!("({}) {clean}", queue_label(follow_up));
                 for badge in attachment_badges {
                     if !transcript_content.ends_with('\n') {
                         transcript_content.push('\n');
@@ -8837,6 +8898,10 @@ impl PiFtuiModel {
     }
 
     fn heartbeat_needed(&self) -> bool {
+        self.animation_needed() || self.file_wait.is_some()
+    }
+
+    fn animation_needed(&self) -> bool {
         self.state == AgentUiState::Working || self.busy.is_some() || self.has_pending_cards()
     }
 
@@ -8938,12 +9003,15 @@ impl PiFtuiModel {
                     return Cmd::none();
                 }
                 self.drain_tool_progress();
+                self.reopen_after_file_list();
                 // Spinner heartbeat: advance and reschedule only while
                 // something animated needs it — a working turn, an
                 // out-of-turn busy operation (issue #203), or a pending
                 // tool card — so idle sessions stay fully parked.
                 if self.heartbeat_needed() {
-                    self.spinner.tick();
+                    if self.animation_needed() {
+                        self.spinner.tick();
+                    }
                     return self.arm_heartbeat();
                 }
                 return Cmd::none();
@@ -11104,6 +11172,10 @@ impl Model for PiFtuiModel {
         // when the handoff completed before its next tick arrived.
         if !self.suspending && std::mem::take(&mut self.heartbeat_parked) && self.heartbeat_needed()
         {
+            cmd = Cmd::batch(vec![cmd, self.arm_heartbeat()]);
+        }
+        // Running animations already keep the heartbeat; an idle UI needs one.
+        if std::mem::take(&mut self.file_tick_due) && !self.animation_needed() {
             cmd = Cmd::batch(vec![cmd, self.arm_heartbeat()]);
         }
         if self.displayed_session_id.is_some()
@@ -14793,6 +14865,21 @@ async fn run_cycle_sibling_branch_command(
     }
 }
 
+/// One conversation entry per skill folder the discovery could not read.
+/// The alternate screen hides the stderr line.
+fn emit_unreadable_skill_folders(
+    folders: &[crate::package_manager::UnreadableFolder],
+    agent_tx: &Sender<PiMsg>,
+) {
+    for folder in folders {
+        let _ = agent_tx.send(PiMsg::AgentError(format!(
+            "Skill warning: {} ({})",
+            folder.message,
+            folder.path.display()
+        )));
+    }
+}
+
 fn emit_extension_startup_warnings(
     handle: &crate::sdk::AgentSessionHandle,
     agent_tx: &Sender<PiMsg>,
@@ -17380,6 +17467,12 @@ pub fn run(
                 if let Some(ext_err) = startup_extension_error {
                     let _ = agent_tx.send(PiMsg::AgentError(ext_err));
                 }
+                emit_unreadable_skill_folders(
+                    driver_resources
+                        .as_ref()
+                        .map_or(&[], crate::resources::ResourceLoader::unreadable_skill_folders),
+                    &agent_tx,
+                );
                 emit_extension_startup_warnings(&handle, &agent_tx);
                 if prewalk_requested {
                     let note = handle.prewalk_target().map_or_else(
@@ -22829,11 +22922,11 @@ mod tests {
             .map(|entry| entry.text.clone())
             .collect::<Vec<_>>();
         assert!(
-            texts.contains(&String::from("(steer) focus on tests")),
+            texts.contains(&String::from("(queued, next step) focus on tests")),
             "{texts:?}"
         );
         assert!(
-            texts.contains(&String::from("(follow-up) then summarize")),
+            texts.contains(&String::from("(queued, after answer) then summarize")),
             "{texts:?}"
         );
 
@@ -36245,7 +36338,6 @@ mod tests {
             "custom",
             "settings",
             "suspend",
-            "working",
             "handoff",
             "mcp",
         ] {
@@ -36293,7 +36385,6 @@ mod tests {
                 ),
                 "settings" => sim.model_mut().settings_pending = true,
                 "suspend" => sim.model_mut().suspending = true,
-                "working" => sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart)),
                 "handoff" => {
                     sim.model_mut().begin_busy("handoff ...");
                     sim.model_mut().busy.as_mut().expect("busy").handoff =
@@ -36326,11 +36417,6 @@ mod tests {
                 ),
                 "settings" => sim.model_mut().settings_pending = false,
                 "suspend" => sim.send(PiFtuiMsg::Resumed),
-                "working" => sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
-                    usage: None,
-                    stop_reason: StopReason::Stop,
-                    error_message: None,
-                })),
                 "handoff" => sim.model_mut().busy = None,
                 _ => sim.model_mut().mcp_auth_request = None,
             }
@@ -36345,6 +36431,226 @@ mod tests {
             assert_eq!(sim.model().input.text(), "/he", "{owner}");
             assert!(!sim.model().autocomplete.open, "{owner}");
         }
+    }
+
+    #[test]
+    fn completion_opens_while_work_runs_and_enter_takes_the_row() {
+        for work in ["answer", "compaction", "bash", "reload"] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+            let mut model = PiFtuiModel::new(rx)
+                .with_submit_channel(submit_tx)
+                .with_turn_control(Arc::default());
+            model.displayed_session_id = Some(String::from("current"));
+            match work {
+                "compaction" => {
+                    model.compaction_request =
+                        Some(CompactionRequest::new(String::from("current")));
+                }
+                "bash" => model.bash_request = Some(BashRequest::new()),
+                "reload" => model.begin_busy("reloading resources ..."),
+                _ => {}
+            }
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            if work == "answer" {
+                sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+            }
+            type_str(&mut sim, "/he");
+            assert!(sim.model().completion_visible(), "{work}");
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert_eq!(sim.model().input.text(), "/help", "{work}");
+            assert!(submit_rx.try_recv().is_err(), "{work}: nothing is sent");
+        }
+    }
+
+    #[test]
+    fn enter_without_a_row_sends_and_escape_closes_the_menu_before_it_aborts() {
+        let provider = Arc::new(
+            crate::providers::openai::OpenAIProvider::new("ftui-completion-fixture")
+                .with_base_url("http://127.0.0.1:1/v1"),
+        );
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::new(&[], std::path::Path::new("."), None),
+            crate::agent::AgentConfig::default(),
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            )),
+            false,
+            crate::compaction::ResolvedCompactionSettings::default(),
+        );
+        let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        );
+        // Never polled: the lane stays live until the turn is dropped.
+        let turn = handle.prompt_controlled(String::from("start"), |_| {});
+        let control = turn.control();
+        let (_agent_tx, rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx).with_turn_control(published_turn_control(control.clone()));
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+
+        type_str(&mut sim, "/he");
+        assert!(sim.model().completion_visible());
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(!sim.model().completion_visible());
+        assert_eq!(sim.model().input.text(), "/he", "no row, nothing taken");
+        assert!(sim.model().transcript.iter().any(|entry| {
+            entry.role == EntryRole::Error && entry.text.starts_with("Commands wait")
+        }));
+
+        type_str(&mut sim, "l");
+        assert!(sim.model().completion_visible());
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(
+            control.snapshot().accepting_input,
+            "first Escape: menu only"
+        );
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(!control.snapshot().accepting_input, "second Escape aborts");
+    }
+
+    #[test]
+    fn menu_offers_the_ui_only_commands_and_prov_puts_provider_first() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        for name in crate::slash_commands::UI_ONLY_COMMANDS {
+            sim.model_mut().input.set_text(&format!("/{name}"));
+            sim.model_mut().maybe_trigger_autocomplete();
+            let offered = sim
+                .model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.insert == format!("/{name}"));
+            assert!(offered, "/{name} is missing from the menu");
+        }
+        sim.model_mut().input.set_text("");
+        type_str(&mut sim, "/prov");
+        assert!(sim.model().completion_visible());
+        assert_eq!(sim.model().autocomplete.items[0].insert, "/provider");
+    }
+
+    /// Tick until `done` holds; the file list loads in a thread.
+    fn tick_until(sim: &mut ProgramSimulator<PiFtuiModel>, done: impl Fn(&PiFtuiModel) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(sim.model()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            sim.inject_event(Event::Tick);
+        }
+    }
+
+    #[test]
+    fn the_first_at_opens_the_menu_when_the_file_list_is_ready() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("notes.txt"), "x").expect("file");
+        let (_tx, mut model) = new_model();
+        model
+            .autocomplete
+            .provider
+            .set_cwd(dir.path().to_path_buf());
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "@");
+        assert!(!sim.model().completion_visible(), "the list is not ready");
+        assert!(sim.model().heartbeat_needed(), "ticks wait for the list");
+        tick_until(&mut sim, PiFtuiModel::completion_visible);
+        assert!(sim.model().completion_visible(), "no second key needed");
+        assert!(
+            sim.model()
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.insert == "@notes.txt")
+        );
+        assert!(!sim.model().heartbeat_needed(), "an idle UI stays idle");
+    }
+
+    #[test]
+    fn a_ready_file_list_does_not_open_the_menu_for_another_draft() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("notes.txt"), "x").expect("file");
+        let (_tx, mut model) = new_model();
+        model
+            .autocomplete
+            .provider
+            .set_cwd(dir.path().to_path_buf());
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "@");
+        sim.inject_event(key(KeyCode::Backspace, Modifiers::empty()));
+        type_str(&mut sim, "x");
+        tick_until(&mut sim, |model| !model.heartbeat_needed());
+        assert!(!sim.model().completion_visible());
+        assert!(!sim.model().heartbeat_needed());
+    }
+
+    #[test]
+    fn an_unreadable_skill_folder_is_reported_in_the_conversation() {
+        // The driver start is too heavy for a test: the emit function runs
+        // with a channel, and the message goes through the model.
+        let folders = vec![crate::package_manager::UnreadableFolder {
+            path: std::path::PathBuf::from("/skills/locked"),
+            message: String::from("cannot read skill folder: Permission denied"),
+        }];
+        let (agent_tx, agent_rx) = mpsc::channel();
+        emit_unreadable_skill_folders(&folders, &agent_tx);
+        let messages: Vec<_> = agent_rx.try_iter().collect();
+        assert_eq!(messages.len(), 1);
+        let (_tx, mut model) = new_model();
+        for message in messages {
+            let _ = model.handle_agent(message);
+        }
+        assert!(model.transcript.iter().any(|entry| {
+            entry.role == EntryRole::Error
+                && entry.text.contains("/skills/locked")
+                && entry.text.contains("Permission denied")
+        }));
+    }
+
+    #[test]
+    fn commands_with_a_fixed_set_of_values_offer_them() {
+        let (_tx, model) = new_model();
+        let models = ["openai/gpt-5", "anthropic/a", "openai/gpt-4o"];
+        let mut sim = ProgramSimulator::new(
+            model.with_available_models(models.iter().map(ToString::to_string).collect()),
+        );
+        sim.init();
+        let cases: [(&str, &[&str]); 4] = [
+            ("/theme ", &["system", "dark", "light"]),
+            (
+                "/thinking ",
+                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ),
+            ("/provider ", &["anthropic", "openai", "claude-code"]),
+            ("/compact ", &["shake", "aggressive"]),
+        ];
+        for (draft, wanted) in cases {
+            sim.model_mut().input.set_text(draft);
+            sim.model_mut().maybe_trigger_autocomplete();
+            let offered: Vec<_> = sim
+                .model()
+                .autocomplete
+                .items
+                .iter()
+                .map(|item| item.insert.as_str())
+                .collect();
+            for value in wanted {
+                assert!(offered.contains(value), "{draft}: {value} in {offered:?}");
+            }
+        }
+        sim.model_mut().input.set_text("");
+        type_str(&mut sim, "/thinking hi");
+        sim.inject_event(key(KeyCode::Tab, Modifiers::empty()));
+        assert_eq!(sim.model().input.text(), "/thinking high");
     }
 
     #[test]

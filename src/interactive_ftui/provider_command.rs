@@ -39,6 +39,22 @@ fn provider_rows(models: &[String], current: Option<&str>) -> Vec<(String, Strin
     rows
 }
 
+/// The id of every provider with models, and of the Claude Code provider.
+pub(super) fn provider_ids(models: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = models
+        .iter()
+        .filter_map(|model| {
+            model
+                .split_once('/')
+                .map(|(provider, _)| provider.to_string())
+        })
+        .collect();
+    ids.push(PROVIDER_ID.to_string());
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 impl PiFtuiModel {
     pub(super) fn route_provider_command(&mut self, name: &str) {
         if !name.is_empty() {
