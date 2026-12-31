@@ -666,10 +666,26 @@ Optional settings can trigger automatic compaction earlier:
   greater than `0` and at most `100`, expressed as a percentage of the active
   model's context window.
 
-Both default to unset, preserving the existing automatic trigger. Omitting a
+Automatic compaction starts at 50 percent of the context window by default.
+When neither field is set in any layer, `threshold_percent` is `50`. If you set
+only `threshold_tokens`, the 50 percent default does not apply. Omitting a
 field or setting it to `null` supplies no override in that configuration layer;
 the usual global/project field merge still applies. Invalid non-null values
 produce a configuration error.
+
+You can change the percent without editing the file:
+
+- The default UI settings list has a "Compact at" row: 40, 50, 60, 70, 80 or
+  near full (100). A value outside the list stays as it is until you pick
+  another one.
+- `/compact auto 60` saves 60 and turns automatic compaction on.
+  `/compact auto off` turns it off. `/compact auto` shows the current value.
+  Neither starts a compaction.
+- During an answer, the file is saved at once. The session uses the new value
+  after the answer.
+
+A percent you pick this way replaces a saved `threshold_tokens`: the newest
+choice wins.
 
 For example, keep the existing reserve and keep-recent budgets while adding
 earlier triggers:

@@ -236,6 +236,18 @@ impl ResolvedCompactionSettings {
         self.trigger_tokens_for_window(self.context_window_tokens)
     }
 
+    /// The effective trigger as a whole percent of the window, rounded. This
+    /// also covers `threshold_tokens` and the reserve cap. Zero without a window.
+    #[must_use]
+    pub fn trigger_percent(&self) -> u8 {
+        let window = u64::from(self.context_window_tokens);
+        if window == 0 {
+            return 0;
+        }
+        let percent = (self.trigger_tokens() * 100 + window / 2) / window;
+        u8::try_from(percent.min(100)).unwrap_or(100)
+    }
+
     fn trigger_tokens_for_window(&self, context_window: u32) -> u64 {
         let mut trigger = u64::from(context_window.saturating_sub(self.reserve_tokens));
         if let Some(tokens) = self.threshold_tokens.filter(|tokens| *tokens > 0) {
@@ -5128,6 +5140,28 @@ mod tests {
         assert!(prepare_compaction(&entries, settings.clone()).is_none());
         settings.enabled = false;
         assert!(prepare_manual_compaction(&entries, settings).is_some());
+    }
+
+    #[test]
+    fn trigger_percent_is_the_effective_trigger_as_a_rounded_share_of_the_window() {
+        let mut settings = ResolvedCompactionSettings {
+            context_window_tokens: 100_000,
+            reserve_tokens: 16_384,
+            threshold_percent: Some(50.0),
+            ..ResolvedCompactionSettings::default()
+        };
+        assert_eq!(settings.trigger_percent(), 50);
+        // The reserve caps "near full": 83,616 of 100,000.
+        settings.threshold_percent = Some(100.0);
+        assert_eq!(settings.trigger_percent(), 84);
+        settings.threshold_percent = Some(33.3);
+        assert_eq!(settings.trigger_percent(), 33);
+        // Own tokens, no percent.
+        settings.threshold_percent = None;
+        settings.threshold_tokens = Some(60_000);
+        assert_eq!(settings.trigger_percent(), 60);
+        settings.context_window_tokens = 0;
+        assert_eq!(settings.trigger_percent(), 0);
     }
 
     #[test]

@@ -117,6 +117,7 @@ check the full `pi --version` output, including the commit hash.
 | `/tree` | Show session branch tree summary. |
 | `/fork [id\|index]` | Fork from a user message (default: last on current path). |
 | `/compact [shake\|aggressive] [notes]` | Compact older context with optional instructions; `aggressive` keeps a smaller recent window, and `shake` drops bulky old tool output without a model request. |
+| `/compact auto [percent\|off]` | Default UI only. Show, set (1 to 100, turns automatic compaction on) or turn off the automatic compaction trigger. It does not start a compaction. |
 | `/shake [notes]` | Alias for `/compact shake [notes]`. |
 | `/reload` | Reload skills/prompts from disk. |
 | `/template <name> [args]` | Expand a prompt template by name. |
@@ -160,8 +161,9 @@ Visualize the conversation branching structure.
 ### Settings (`/settings`)
 
 On the default FrankenTUI stack, `/settings` or **F2** opens an editor for
-automatic retry and provider fallback, automatic context compaction, steering
-and follow-up delivery, image resizing, persistent activation of the optional
+automatic retry and provider fallback, automatic context compaction, the
+"Compact at" share of the context window (40, 50, 60, 70, 80 or near full),
+steering and follow-up delivery, image resizing, persistent activation of the optional
 `eval`, `github`, `security_scan`, and `subagent` tools, thinking-block
 visibility, transcript spacing, the double-Escape action, and completion menu
 height. It also holds three optional features, which are off by default and
@@ -186,6 +188,12 @@ the live preferences unchanged and reports the error. Disabling automatic
 recovery preserves its retry budgets and fallback state for re-enabling;
 disabling compaction invalidates any pending background summary. Settings open
 when the agent is idle. Custom `openSettings` keybindings are supported.
+
+The status line shows the context use and where automatic compaction starts,
+for example `CTX ██░░░ 42% / 50%`. The second number is the effective trigger
+as a percent of the context window, rounded. It also covers
+`compaction.threshold_tokens` and the reserve limit. On a narrow line the
+` / 50%` part goes first. It is not shown when automatic compaction is off.
 
 Use `/thinking` to change reasoning level and `/theme` to select a theme. The
 classic stack retains its own settings selector and exposes the same four

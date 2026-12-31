@@ -2344,6 +2344,9 @@ pub struct FtuiStatusSnapshot {
     pub context_pct: u8,
     /// The model's context window in tokens; 0 when unknown.
     pub context_window: u32,
+    /// Where auto compaction starts, as a percent of the window; `None`
+    /// when auto compaction is off.
+    pub compact_pct: Option<u8>,
     pub cost_usd: f64,
     pub tokens: u64,
     pub session_name: String,
@@ -2429,6 +2432,10 @@ pub enum PiMsg {
         snapshot: crate::interactive_ftui::SettingsSnapshot,
         changed: Option<crate::interactive_ftui::SettingsKey>,
     },
+    /// The current effective settings, stored without opening the settings
+    /// menu. The UI needs the file path to save `/compact auto` itself.
+    #[cfg(feature = "ftui")]
+    SettingsKnown(crate::interactive_ftui::SettingsSnapshot),
     /// The options screen was saved or skipped: the effective settings, and
     /// a warning when they could not be written (they still apply now).
     #[cfg(feature = "ftui")]

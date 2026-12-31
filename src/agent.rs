@@ -26030,6 +26030,13 @@ impl AgentSession {
         self.compaction_settings.enabled = enabled;
     }
 
+    /// Move the automatic trigger to a share of the model's context window.
+    /// It replaces a saved token threshold: the newest choice wins.
+    pub const fn set_compaction_threshold_percent(&mut self, percent: f64) {
+        self.compaction_settings.threshold_percent = Some(percent);
+        self.compaction_settings.threshold_tokens = None;
+    }
+
     pub fn provider_admission_gate(&self) -> ProviderAdmissionGate {
         self.provider_admission.clone()
     }

@@ -585,7 +585,12 @@ impl AutocompleteProvider {
         let query = token.text.trim();
         let values: Vec<String> = match command {
             "/thinking" => THINKING_LEVELS.iter().map(ToString::to_string).collect(),
-            "/compact" => COMPACT_MODES.iter().map(ToString::to_string).collect(),
+            // `auto` is a setting only the default UI runs.
+            "/compact" => COMPACT_MODES
+                .iter()
+                .filter(|mode| self.ui_commands || **mode != "auto")
+                .map(ToString::to_string)
+                .collect(),
             _ => self
                 .argument_values
                 .get(command)
@@ -1488,7 +1493,7 @@ fn template_argument_token(text: &str, cursor: usize) -> Option<TokenAtCursor<'_
 }
 
 const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const COMPACT_MODES: [&str; 2] = ["shake", "aggressive"];
+const COMPACT_MODES: [&str; 3] = ["shake", "aggressive", "auto"];
 
 /// Commands that take one value from a list, with the spellings that run them.
 const VALUE_COMMANDS: [(&str, &[&str]); 4] = [
@@ -2679,6 +2684,15 @@ mod tests {
         };
         assert!(!offers(&mut classic));
         assert!(offers(&mut ui));
+        let values = |provider: &mut AutocompleteProvider| {
+            provider
+                .suggest("/compact ", 9)
+                .items
+                .iter()
+                .any(|item| item.insert == "auto")
+        };
+        assert!(!values(&mut classic));
+        assert!(values(&mut ui));
     }
 
     #[test]

@@ -435,6 +435,9 @@ pub struct ResolvedExtensionRisk {
     pub settings: crate::extensions::RuntimeRiskConfig,
 }
 
+/// Automatic compaction starts at this share of the context window.
+pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: f64 = 50.0;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionSettings {
@@ -1576,6 +1579,17 @@ impl Config {
         &self,
         context_window_tokens: u32,
     ) -> crate::compaction::ResolvedCompactionSettings {
+        let threshold_tokens = self.compaction.as_ref().and_then(|c| c.threshold_tokens);
+        let threshold_percent = self
+            .compaction
+            .as_ref()
+            .and_then(|c| c.threshold_percent)
+            // Own tokens win: the default must not cap them.
+            .or_else(|| {
+                threshold_tokens
+                    .is_none()
+                    .then_some(DEFAULT_COMPACTION_THRESHOLD_PERCENT)
+            });
         crate::compaction::ResolvedCompactionSettings {
             enabled: self.compaction_enabled(),
             context_window_tokens: if context_window_tokens == 0 {
@@ -1585,8 +1599,8 @@ impl Config {
             },
             reserve_tokens: self.compaction_reserve_tokens(),
             keep_recent_tokens: self.compaction_keep_recent_tokens(),
-            threshold_tokens: self.compaction.as_ref().and_then(|c| c.threshold_tokens),
-            threshold_percent: self.compaction.as_ref().and_then(|c| c.threshold_percent),
+            threshold_tokens,
+            threshold_percent,
             method_order: self
                 .compaction
                 .as_ref()
@@ -3565,6 +3579,31 @@ mod tests {
     }
 
     #[test]
+    fn compaction_triggers_at_half_the_window_by_default() {
+        let resolved = Config::default().resolved_compaction_settings(1_000_000);
+        assert_eq!(resolved.trigger_tokens(), 500_000);
+    }
+
+    #[test]
+    fn own_compaction_threshold_replaces_the_half_window_default() {
+        let trigger = |content: &str| {
+            serde_json::from_str::<Config>(content)
+                .expect("settings")
+                .resolved_compaction_settings(100_000)
+                .trigger_tokens()
+        };
+        assert_eq!(trigger(r#"{"compaction":{"thresholdPercent":75}}"#), 75_000);
+        assert_eq!(
+            trigger(r#"{"compaction":{"thresholdPercent":100}}"#),
+            100_000 - 16_384
+        );
+        assert_eq!(
+            trigger(r#"{"compaction":{"thresholdTokens":60000}}"#),
+            60_000
+        );
+    }
+
+    #[test]
     fn compaction_threshold_settings_validate_aliases_and_roundtrip() {
         for content in [
             r#"{"compaction":{"thresholdTokens":60000,"thresholdPercent":75.5}}"#,
@@ -3587,8 +3626,8 @@ mod tests {
             let config: Config = serde_json::from_str(content).expect("legacy settings");
             let resolved = config.resolved_compaction_settings(100_000);
             assert_eq!(resolved.threshold_tokens, None);
-            assert_eq!(resolved.threshold_percent, None);
-            assert_eq!(resolved.trigger_tokens(), 100_000 - 16_384);
+            assert_eq!(resolved.threshold_percent, Some(50.0));
+            assert_eq!(resolved.trigger_tokens(), 50_000);
             if let Some(settings) = config.compaction.as_ref() {
                 let encoded = serde_json::to_value(settings).expect("legacy compaction settings");
                 assert!(encoded.get("threshold_tokens").is_none());

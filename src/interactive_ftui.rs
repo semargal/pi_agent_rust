@@ -2319,6 +2319,9 @@ pub enum UiCommand {
     Settings,
     /// Save one preference, then apply it to the existing live session.
     SetSetting { key: SettingsKey, value: String },
+    /// `/compact auto`: the UI already saved the file; apply it to the live
+    /// session. `percent` is `None` when only the on/off state changes.
+    ApplyCompactAuto { percent: Option<u32>, enabled: bool },
     /// The options screen closed: save these choices (none for Esc) and
     /// record that it was offered.
     SaveOptions { choices: Vec<(SettingsKey, String)> },
@@ -2610,9 +2613,52 @@ fn strip_command<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+/// What `/compact auto` asks for, parsed once at the command border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactAuto {
+    Show,
+    Off,
+    Percent(u8),
+    /// A whole number outside 1 to 100.
+    OutOfRange,
+}
+
+/// `/compact auto`, `/compact auto off` and `/compact auto 1..=100`. Any other
+/// text after `auto` is a focus for a normal compaction, so it is not claimed.
+fn parse_compact_auto(input: &str) -> Option<CompactAuto> {
+    let input = input.trim();
+    let (command, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if !command.eq_ignore_ascii_case("/compact") {
+        return None;
+    }
+    let (first, rest) = arguments
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((arguments.trim(), ""));
+    if !first.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        Some(CompactAuto::Show)
+    } else if rest.eq_ignore_ascii_case("off") {
+        Some(CompactAuto::Off)
+    } else {
+        // A single whole number is a percent; anything else is a focus text.
+        let number = rest.parse::<i64>().ok()?;
+        Some(match u8::try_from(number) {
+            Ok(percent) if (1..=100).contains(&percent) => CompactAuto::Percent(percent),
+            _ => CompactAuto::OutOfRange,
+        })
+    }
+}
+
 /// Parse maintenance intent once for immediate and queued requests. Only a
 /// leading, whole mode token is special; the remaining focus is literal text.
 fn parse_compaction_command(input: &str) -> Option<(ManualCompactionMode, Option<&str>)> {
+    if parse_compact_auto(input).is_some() {
+        return None;
+    }
     let input = input.trim();
     let (command, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let arguments = arguments.trim();
@@ -5824,6 +5870,7 @@ impl PiFtuiModel {
                 }
             }
             PiMsg::OptionsSaved { snapshot, warning } => self.options_saved(snapshot, warning),
+            PiMsg::SettingsKnown(snapshot) => self.settings_snapshot = Some(snapshot),
             PiMsg::MessagePicker { .. }
                 if self.handoff_in_progress()
                     || self.compaction_request.is_some()
@@ -6367,6 +6414,14 @@ impl PiFtuiModel {
             }
             self.input.set_text(&message);
             self.submit_mid_turn(true);
+            return;
+        }
+        // A setting, not a compaction: save now, apply after the answer.
+        if let Some(auto) = parse_compact_auto(&clean) {
+            self.record_history(&clean);
+            self.input.set_text("");
+            self.autocomplete.close();
+            self.compact_auto_command(auto);
             return;
         }
         if self.queue_compaction_command(&clean) {
@@ -7279,6 +7334,10 @@ impl PiFtuiModel {
             });
             return true;
         }
+        if let Some(auto) = parse_compact_auto(clean) {
+            self.compact_auto_command(auto);
+            return true;
+        }
         if let Some((mode, instructions)) = parse_compaction_command(clean) {
             self.start_compaction_command(clean, mode, instructions.map(str::to_string));
             return true;
@@ -7388,7 +7447,7 @@ impl PiFtuiModel {
                 EntryRole::System,
                 String::from(
                     "pi commands: /model or /switch [model[:level]], /provider [name], /queue <message>, /resume, /new, \
-                     /session, /name <name>, /plan, /goal status, /compact [shake|aggressive] [focus], /tree, /undo [n], /redo [n], \
+                     /session, /name <name>, /plan, /goal status, /compact [shake|aggressive|auto [percent|off]] [focus], /tree, /undo [n], /redo [n], \
                      /export [path], /copy [code|cmd|link], /dump, /pin, /delete, /share, /tan <task>, /usage, /mcp, \
                      /add-dir <dir>, /remove-dir <dir>, /crash [list|show|delete], \
                      /thinking or /effort [level], /fast [tier], /skillful [on|off|status], /branch (or Esc Esc), /theme [name], /changelog, /clear, /hotkeys, \
@@ -7951,16 +8010,27 @@ impl PiFtuiModel {
                     .settings_snapshot
                     .as_ref()
                     .map(|settings| settings.value(key));
-                let (items, values) = key
-                    .choices()
-                    .iter()
-                    .map(|(value, label)| {
+                // A value saved by hand stays visible as the current choice.
+                let custom = current
+                    .as_deref()
+                    .filter(|value| !key.choices().iter().any(|(choice, _)| choice == value))
+                    .map(|value| {
+                        let label = if key == SettingsKey::CompactAt {
+                            format!("{value}%")
+                        } else {
+                            value.to_string()
+                        };
+                        (format!("{label} (current)"), value.to_string())
+                    });
+                let (items, values) = custom
+                    .into_iter()
+                    .chain(key.choices().iter().map(|(value, label)| {
                         let selected = current.as_deref() == Some(*value);
                         (
                             format!("{label}{}", if selected { " (current)" } else { "" }),
                             (*value).to_string(),
                         )
-                    })
+                    }))
                     .unzip();
                 let mut picker = PickerOverlay::new(
                     format!("{} (Enter saves, Esc returns)", key.label()),
@@ -7976,6 +8046,10 @@ impl PiFtuiModel {
                 self.picker = Some(picker);
             }
             PickerKind::SettingValue(key) => {
+                // The "current" row of a hand-saved value is not a choice.
+                if !key.choices().iter().any(|(value, _)| *value == choice) {
+                    return;
+                }
                 self.settings_pending = true;
                 self.begin_busy("saving settings ...");
                 self.send_settings_command(UiCommand::SetSetting {
@@ -8316,6 +8390,65 @@ impl PiFtuiModel {
             tick_pending: true,
             handoff: None,
         });
+    }
+
+    /// `/compact auto`: save at once, here, so the file is right even while an
+    /// answer runs. The driver applies the value live when it is free.
+    fn compact_auto_command(&mut self, auto: CompactAuto) {
+        let Some(snapshot) = self.settings_snapshot.as_mut() else {
+            self.push_entry(
+                EntryRole::Error,
+                String::from("Settings are not ready yet; try again in a moment."),
+            );
+            return;
+        };
+        let (percent, enabled) = match auto {
+            CompactAuto::Show => {
+                let state = if snapshot.auto_compaction {
+                    "on"
+                } else {
+                    "off"
+                };
+                let note = format!(
+                    "Auto compaction is {state}. It starts at {}% of the context window.",
+                    snapshot.compact_at
+                );
+                self.push_entry(EntryRole::System, note);
+                return;
+            }
+            CompactAuto::OutOfRange => {
+                self.push_entry(
+                    EntryRole::Error,
+                    String::from("Usage: /compact auto [1 to 100 | off]"),
+                );
+                return;
+            }
+            CompactAuto::Off => (None, false),
+            CompactAuto::Percent(percent) => (Some(u32::from(percent)), true),
+        };
+        let saved = settings::compact_auto_patch(percent, enabled)
+            .and_then(|patch| crate::config::Config::patch_settings_to_path(&snapshot.path, patch));
+        if let Err(err) = saved {
+            self.push_entry(
+                EntryRole::Error,
+                format!("Settings could not be saved: {err}"),
+            );
+            return;
+        }
+        snapshot.auto_compaction = enabled;
+        if let Some(percent) = percent {
+            snapshot.compact_at = percent;
+        }
+        let note = if enabled {
+            format!(
+                "Auto compaction is on. It starts at {}% of the context window.",
+                snapshot.compact_at
+            )
+        } else {
+            String::from("Auto compaction is off.")
+        };
+        self.push_entry(EntryRole::System, note);
+        self.send_command(UiCommand::ApplyCompactAuto { percent, enabled });
     }
 
     fn start_compaction_command(
@@ -15490,6 +15623,10 @@ async fn send_status_snapshot(
             vcs: crate::interactive::read_vcs_info(cwd),
             context_pct: context_percent(context_tokens, context_window),
             context_window: context_window.unwrap_or(0),
+            compact_pct: handle
+                .compaction_settings()
+                .enabled
+                .then(|| handle.compaction_settings().trigger_percent()),
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
             session_name,
@@ -15604,8 +15741,17 @@ fn render_compact_status(
         // The size is the first detail to go once the bar no longer has room.
         let label = (snapshot.context_window > 0)
             .then(|| format!(" {}", compact_token_count(snapshot.context_window)));
-        size =
-            label.filter(|label| width >= display_width(&context) + display_width(label) + 6 + 11);
+        let fits = |context: &str, label: Option<&String>| {
+            width >= display_width(context) + label.map_or(0, |label| display_width(label)) + 6 + 11
+        };
+        // The compaction target is the very first detail to go.
+        if let Some(target) = snapshot.compact_pct {
+            let with_target = format!("{context} / {}%", target.min(100));
+            if fits(&with_target, label.as_ref()) {
+                context = with_target;
+            }
+        }
+        size = label.filter(|label| fits(&context, Some(label)));
     }
     let context_width = display_width(&context) + size.as_deref().map_or(0, display_width);
     let model = sanitize(&snapshot.model);
@@ -17436,6 +17582,8 @@ pub fn run(
                 let mut settings_controller =
                     settings::SettingsController::new(settings_config, settings_path, &handle)
                         .with_model_path(model_settings_path.clone());
+                // The UI saves `/compact auto` itself, so it needs the file path.
+                let _ = agent_tx.send(PiMsg::SettingsKnown(settings_controller.snapshot(&handle)));
                 sync_file_argument_context(&driver_file_arguments, &handle);
                 // Replacements must retain the exact live root set, including
                 // saved roots the SDK restored and later /remove-dir changes.
@@ -17678,6 +17826,14 @@ pub fn run(
                                         {
                                             compaction.enabled = snapshot.auto_compaction;
                                         }
+                                        if key == SettingsKey::CompactAt
+                                            && let Some(compaction) =
+                                                &mut resume_template.compaction_settings
+                                        {
+                                            compaction.threshold_tokens = handle.compaction_settings().threshold_tokens;
+                                            compaction.threshold_percent =
+                                                handle.compaction_settings().threshold_percent;
+                                        }
                                         if let Some(source) = &mut resource_source {
                                             source.config = settings_controller.config().clone();
                                         }
@@ -17732,6 +17888,20 @@ pub fn run(
                                     }
                                 }
                             }
+                        }
+                        Ok(UiCommand::ApplyCompactAuto { percent, enabled }) => {
+                            let snapshot =
+                                settings_controller.apply_compact_auto(&mut handle, percent, enabled);
+                            if let Some(compaction) = &mut resume_template.compaction_settings {
+                                compaction.enabled = enabled;
+                                compaction.threshold_tokens = handle.compaction_settings().threshold_tokens;
+                                compaction.threshold_percent =
+                                    handle.compaction_settings().threshold_percent;
+                            }
+                            if let Some(source) = &mut resource_source {
+                                source.config = settings_controller.config().clone();
+                            }
+                            let _ = agent_tx.send(PiMsg::SettingsKnown(snapshot));
                         }
                         Ok(UiCommand::SaveOptions { choices }) => {
                             let pairs: Vec<(SettingsKey, &str)> = choices
@@ -23229,6 +23399,7 @@ mod tests {
             model_fallback: true,
             fallback_on: crate::failover::FallbackOn::Any,
             auto_compaction: true,
+            compact_at: 50,
             steering: crate::agent::QueueMode::OneAtATime,
             follow_up: crate::agent::QueueMode::OneAtATime,
             auto_resize_images: true,
@@ -23319,6 +23490,174 @@ mod tests {
             submit_rx.try_recv().is_err(),
             "dismissing settings must not submit a prompt"
         );
+    }
+
+    #[test]
+    fn compact_at_outside_the_list_is_shown_as_current_and_kept() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(key(KeyCode::F(2), Modifiers::empty()));
+        assert_eq!(submit_rx.try_recv().expect("F2"), UiCommand::Settings);
+        let mut snapshot = settings_snapshot_fixture();
+        snapshot.compact_at = 65;
+        sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot,
+            changed: None,
+        }));
+        let row = SettingsKey::ALL
+            .iter()
+            .position(|key| *key == SettingsKey::CompactAt)
+            .expect("row");
+        let picker = sim.model().picker.as_ref().expect("settings");
+        assert_eq!(picker.items[row], "Compact at: 65");
+        for _ in 0..row {
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        }
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let picker = sim.model().picker.as_ref().expect("choices");
+        assert_eq!(
+            picker.kind,
+            PickerKind::SettingValue(SettingsKey::CompactAt)
+        );
+        assert_eq!(picker.items[picker.selected], "65% (current)");
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(sim.model().picker.is_none());
+        assert_eq!(
+            sim.model()
+                .settings_snapshot
+                .as_ref()
+                .expect("snapshot")
+                .compact_at,
+            65
+        );
+        assert!(submit_rx.try_recv().is_err(), "closing must save nothing");
+    }
+
+    #[test]
+    fn compact_auto_saves_and_toggles_without_starting_a_compaction() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        model.settings_snapshot = Some(SettingsSnapshot {
+            path: path.clone(),
+            auto_compaction: false,
+            ..settings_snapshot_fixture()
+        });
+        let saved = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved file"))
+                .expect("JSON")
+        };
+
+        assert!(model.route_slash_command("/compact auto 60"));
+        assert_eq!(saved()["compaction"]["threshold_percent"], 60);
+        assert_eq!(saved()["compaction"]["enabled"], true);
+        assert_eq!(
+            submit_rx.try_recv().expect("live update"),
+            UiCommand::ApplyCompactAuto {
+                percent: Some(60),
+                enabled: true,
+            }
+        );
+
+        assert!(model.route_slash_command("/compact auto off"));
+        assert_eq!(saved()["compaction"]["enabled"], false);
+        assert_eq!(saved()["compaction"]["threshold_percent"], 60);
+        assert_eq!(
+            submit_rx.try_recv().expect("live update"),
+            UiCommand::ApplyCompactAuto {
+                percent: None,
+                enabled: false,
+            }
+        );
+
+        assert!(model.route_slash_command("/compact auto"));
+        let note = &model.transcript.last().expect("current value").text;
+        assert!(note.contains("off") && note.contains("60%"), "{note}");
+        assert!(submit_rx.try_recv().is_err(), "no command, no compaction");
+        assert!(model.compaction_request.is_none());
+    }
+
+    #[test]
+    fn compact_auto_rejects_a_percent_out_of_range_and_keeps_a_focus_text() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        model.displayed_session_id = Some("compact-owner".into());
+        model.settings_snapshot = Some(SettingsSnapshot {
+            path: path.clone(),
+            ..settings_snapshot_fixture()
+        });
+        for typed in ["/compact auto 0", "/compact auto 101"] {
+            assert!(model.route_slash_command(typed));
+            let last = model.transcript.last().expect("error message");
+            assert_eq!(last.role, EntryRole::Error, "{typed}");
+            assert!(last.text.contains("1 to 100"), "{}", last.text);
+            assert!(submit_rx.try_recv().is_err(), "{typed} sent a command");
+            assert!(!path.exists(), "{typed} wrote the file");
+            assert_eq!(model.settings_snapshot.as_ref().unwrap().compact_at, 50);
+        }
+
+        assert!(model.route_slash_command("/compact auto tests first"));
+        let UiCommand::Compact {
+            mode, instructions, ..
+        } = submit_rx.try_recv().expect("normal compaction")
+        else {
+            panic!("compact route");
+        };
+        assert_eq!(mode, ManualCompactionMode::Summary);
+        assert_eq!(instructions.as_deref(), Some("auto tests first"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn compact_auto_during_an_answer_is_saved_at_once_and_not_queued() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        model.displayed_session_id = Some("compact-owner".into());
+        model.settings_snapshot = Some(SettingsSnapshot {
+            path: path.clone(),
+            ..settings_snapshot_fixture()
+        });
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.model_mut().input.set_text("/compact auto 60");
+        sim.model_mut().submit_mid_turn(false);
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved at once"))
+                .expect("JSON");
+        assert_eq!(saved["compaction"]["threshold_percent"], 60);
+        assert_eq!(
+            submit_rx
+                .try_recv()
+                .expect("live update for after the answer"),
+            UiCommand::ApplyCompactAuto {
+                percent: Some(60),
+                enabled: true,
+            }
+        );
+        assert!(submit_rx.try_recv().is_err());
+        assert!(sim.model().queued_compaction.is_none());
+        assert!(
+            sim.model()
+                .transcript
+                .iter()
+                .all(|entry| !entry.text.contains("Commands wait")),
+            "must not be refused"
+        );
+        assert_eq!(sim.model().input.text(), "");
     }
 
     #[test]
@@ -36631,7 +36970,7 @@ mod tests {
                 &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             ),
             ("/provider ", &["anthropic", "openai", "claude-code"]),
-            ("/compact ", &["shake", "aggressive"]),
+            ("/compact ", &["shake", "aggressive", "auto"]),
         ];
         for (draft, wanted) in cases {
             sim.model_mut().input.set_text(draft);
@@ -44166,6 +44505,51 @@ mod tests {
         assert!(spans.iter().all(|span| !span.ends_with('K')), "{spans:?}");
         assert_eq!(spans[2], "CTX ██░░░ 42%");
         assert_eq!(spans[3], " │ ");
+    }
+
+    fn status_with_target(target: Option<u8>, width: usize) -> Vec<String> {
+        let snapshot = crate::interactive::FtuiStatusSnapshot {
+            model: String::from("GPT"),
+            mode: String::from("act"),
+            cwd: String::from("~/dev/infra"),
+            vcs: Some(String::from("main")),
+            context_pct: 42,
+            context_window: 500_000,
+            compact_pct: target,
+            ..crate::interactive::FtuiStatusSnapshot::default()
+        };
+        render_compact_status(&snapshot, width, &FtuiPalette::default())
+            .iter()
+            .map(|span| span.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn status_shows_the_compaction_trigger_and_drops_it_first() {
+        let wide = status_with_target(Some(50), 100);
+        assert!(
+            wide.iter().any(|span| span == "CTX ██░░░ 42% / 50%"),
+            "{wide:?}"
+        );
+        let off = status_with_target(None, 100);
+        assert!(off.iter().any(|span| span == "CTX ██░░░ 42%"), "{off:?}");
+
+        let mut dropped_alone = false;
+        for width in 0..=100 {
+            let spans = status_with_target(Some(50), width);
+            let total: usize = spans.iter().map(|span| display_width(span)).sum();
+            assert!(total <= width, "{width}: {spans:?}");
+            let target = spans.iter().any(|span| span.ends_with(" / 50%"));
+            let size = spans.iter().any(|span| span == " 500K");
+            assert!(!target || size, "{width}: the target outlived the size");
+            dropped_alone |= size && !target;
+            assert!(
+                status_with_target(None, width)
+                    .iter()
+                    .all(|span| !span.contains(" / 50%"))
+            );
+        }
+        assert!(dropped_alone, "the target never went before the size");
     }
 
     #[test]

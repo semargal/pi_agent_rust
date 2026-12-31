@@ -6286,6 +6286,23 @@ mod tests {
     }
 
     #[test]
+    fn default_compaction_trigger_follows_a_model_change() {
+        let mut session = AgentSession::new(
+            Agent::new(
+                Arc::new(SilentProvider),
+                ToolRegistry::from_tools(Vec::new()),
+                AgentConfig::default(),
+            ),
+            Arc::new(Mutex::new(Session::in_memory())),
+            false,
+            crate::config::Config::default().resolved_compaction_settings(1_000_000),
+        );
+        assert_eq!(session.compaction_settings().trigger_tokens(), 500_000);
+        session.set_compaction_context_window(200_000);
+        assert_eq!(session.compaction_settings().trigger_tokens(), 100_000);
+    }
+
+    #[test]
     fn context_usage_measures_supplied_replacement_messages_without_retained_history() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {

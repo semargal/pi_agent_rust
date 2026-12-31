@@ -1299,6 +1299,7 @@ impl PiApp {
             // Suggestions and the options screen exist only on the FTUI stack.
             PiMsg::PromptSuggestion { .. }
             | PiMsg::OptionsSaved { .. }
+            | PiMsg::SettingsKnown(_)
             | PiMsg::ExtensionUiRequestTracked { .. }
             | PiMsg::ExtensionUiRequestRetired { .. }
             | PiMsg::HandoffFinished { .. }

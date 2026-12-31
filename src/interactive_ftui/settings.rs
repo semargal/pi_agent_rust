@@ -37,6 +37,8 @@ pub enum SettingsKey {
     ModelFallback,
     FallbackOn,
     AutoCompaction,
+    /// `compaction.threshold_percent`.
+    CompactAt,
     SteeringMode,
     FollowUpMode,
     AutoResizeImages,
@@ -57,11 +59,12 @@ pub enum SettingsKey {
 }
 
 impl SettingsKey {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::AutoRetry,
         Self::ModelFallback,
         Self::FallbackOn,
         Self::AutoCompaction,
+        Self::CompactAt,
         Self::SteeringMode,
         Self::FollowUpMode,
         Self::AutoResizeImages,
@@ -84,6 +87,7 @@ impl SettingsKey {
             Self::ModelFallback => "model-fallback",
             Self::FallbackOn => "fallback-on",
             Self::AutoCompaction => "compaction",
+            Self::CompactAt => "compact-at",
             Self::SteeringMode => "steering",
             Self::FollowUpMode => "follow-up",
             Self::AutoResizeImages => "image-resize",
@@ -120,6 +124,7 @@ impl SettingsKey {
             Self::ModelFallback => "Allow recovery to switch models",
             Self::FallbackOn => "Provider fallback trigger",
             Self::AutoCompaction => "Automatic context compaction",
+            Self::CompactAt => "Compact at",
             Self::SteeringMode => "Steering message delivery",
             Self::FollowUpMode => "Follow-up message delivery",
             Self::AutoResizeImages => "Resize attached images",
@@ -151,6 +156,14 @@ impl SettingsKey {
             | Self::SuggestNext
             | Self::ClaudeProvider => &[("on", "On"), ("off", "Off")],
             Self::InputKeys => &[("normal", "Normal"), ("helix", "Helix")],
+            Self::CompactAt => &[
+                ("40", "40%"),
+                ("50", "50%"),
+                ("60", "60%"),
+                ("70", "70%"),
+                ("80", "80%"),
+                ("100", "Near full"),
+            ],
             Self::FallbackOn => &[
                 ("any", "Any recoverable provider failure"),
                 ("usage-limit", "Account usage limits only"),
@@ -183,7 +196,13 @@ impl SettingsKey {
     }
 
     fn patch(self, value: &str) -> Result<serde_json::Value> {
-        if !self.choices().iter().any(|(choice, _)| *choice == value) {
+        // `/compact auto N` may save any whole percent, not only a menu row.
+        let known = if self == Self::CompactAt {
+            value.parse::<u8>().is_ok_and(|p| (1..=100).contains(&p))
+        } else {
+            self.choices().iter().any(|(choice, _)| *choice == value)
+        };
+        if !known {
             return Err(Error::validation(format!(
                 "Invalid value for {}: {value}",
                 self.label()
@@ -202,6 +221,17 @@ impl SettingsKey {
                 "retry": {"fallback_on": value, "fallbackOn": null},
             }),
             Self::AutoCompaction => serde_json::json!({"compaction": {"enabled": enabled}}),
+            Self::CompactAt => serde_json::json!({
+                "compaction": {
+                    "threshold_percent": value.parse::<u32>().map_err(|err| {
+                        Error::validation(format!("Invalid compaction percent: {err}"))
+                    })?,
+                    "thresholdPercent": null,
+                    // The newest choice wins over a saved token count.
+                    "threshold_tokens": null,
+                    "thresholdTokens": null,
+                },
+            }),
             Self::SteeringMode => serde_json::json!({
                 "steering_mode": value, "steeringMode": null, "queueMode": null,
             }),
@@ -262,6 +292,11 @@ impl SettingsKey {
             Self::AutoCompaction => {
                 config.compaction.get_or_insert_default().enabled = Some(enabled);
             }
+            Self::CompactAt => {
+                let compaction = config.compaction.get_or_insert_default();
+                compaction.threshold_percent = value.parse().ok();
+                compaction.threshold_tokens = None;
+            }
             Self::SteeringMode => config.steering_mode = Some(value.to_string()),
             Self::FollowUpMode => config.follow_up_mode = Some(value.to_string()),
             Self::AutoResizeImages => {
@@ -309,6 +344,8 @@ pub struct SettingsSnapshot {
     pub model_fallback: bool,
     pub fallback_on: FallbackOn,
     pub auto_compaction: bool,
+    /// Percent of the window where compaction starts.
+    pub compact_at: u32,
     pub steering: QueueMode,
     pub follow_up: QueueMode,
     pub auto_resize_images: bool,
@@ -333,6 +370,7 @@ impl SettingsSnapshot {
             SettingsKey::ModelFallback => on_off(self.model_fallback),
             SettingsKey::FallbackOn => self.fallback_on.as_str(),
             SettingsKey::AutoCompaction => on_off(self.auto_compaction),
+            SettingsKey::CompactAt => return self.compact_at.to_string(),
             SettingsKey::SteeringMode => self.steering.as_str(),
             SettingsKey::FollowUpMode => self.follow_up.as_str(),
             SettingsKey::AutoResizeImages => on_off(self.auto_resize_images),
@@ -368,6 +406,29 @@ impl SettingsSnapshot {
 
 const fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
+}
+
+/// The menu shows the saved percent, rounded. Without one (only
+/// `threshold_tokens` is set) it shows the effective trigger.
+fn compact_at_percent(settings: &crate::compaction::ResolvedCompactionSettings) -> u32 {
+    let Some(percent) = settings.threshold_percent else {
+        return u32::from(settings.trigger_percent());
+    };
+    // A valid percent is in 1..=100, so the cast cannot lose data.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = percent.round().clamp(0.0, 100.0) as u32;
+    whole
+}
+
+/// The file change of `/compact auto`: the percent (when given) and the
+/// on/off state in one locked write.
+pub(super) fn compact_auto_patch(percent: Option<u32>, enabled: bool) -> Result<serde_json::Value> {
+    let mut patch = match percent {
+        Some(percent) => SettingsKey::CompactAt.patch(&percent.to_string())?,
+        None => serde_json::json!({"compaction": {}}),
+    };
+    patch["compaction"]["enabled"] = serde_json::json!(enabled);
+    Ok(patch)
 }
 
 /// Values are validated against `SettingsKey::choices` before applying.
@@ -464,6 +525,7 @@ impl SettingsController {
             model_fallback: policy.model_fallback,
             fallback_on: policy.fallback_on,
             auto_compaction: handle.compaction_settings().enabled,
+            compact_at: compact_at_percent(handle.compaction_settings()),
             steering,
             follow_up,
             auto_resize_images: handle.file_argument_options().auto_resize_images,
@@ -621,6 +683,13 @@ impl SettingsController {
             SettingsKey::AutoCompaction => {
                 handle.session_mut().set_auto_compaction(value == "on");
             }
+            SettingsKey::CompactAt => {
+                if let Ok(percent) = value.parse::<f64>() {
+                    handle
+                        .session_mut()
+                        .set_compaction_threshold_percent(percent);
+                }
+            }
             SettingsKey::SteeringMode | SettingsKey::FollowUpMode => {
                 let mode = if value == "all" {
                     QueueMode::All
@@ -644,6 +713,19 @@ impl SettingsController {
         }
         key.update_config(&mut self.config, value);
         self.snapshot(handle)
+    }
+
+    /// Apply a `/compact auto` change the UI already saved.
+    pub(super) fn apply_compact_auto(
+        &mut self,
+        handle: &mut AgentSessionHandle,
+        percent: Option<u32>,
+        enabled: bool,
+    ) -> SettingsSnapshot {
+        if let Some(percent) = percent {
+            self.apply_live(handle, SettingsKey::CompactAt, &percent.to_string());
+        }
+        self.apply_live(handle, SettingsKey::AutoCompaction, on_off(enabled))
     }
 
     /// Save a `/theme` choice (a name or theme spec the UI already applied)
@@ -751,6 +833,96 @@ mod tests {
         assert!(loaded.compaction_enabled());
         assert_eq!(loaded.steering_queue_mode(), QueueMode::All);
         assert_eq!(loaded.follow_up_queue_mode(), QueueMode::All);
+    }
+
+    #[test]
+    fn compact_at_saves_one_percent_value_and_applies_at_once() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"compaction":{"thresholdPercent":55,"reserveTokens":3210}}"#,
+        )
+        .expect("seed");
+        let mut handle = handle();
+        let mut settings = SettingsController::new(Config::default(), path.clone(), &handle);
+        assert_eq!(
+            SettingsKey::CompactAt
+                .choices()
+                .iter()
+                .map(|(value, _)| *value)
+                .collect::<Vec<_>>(),
+            ["40", "50", "60", "70", "80", "100"]
+        );
+        assert_eq!(SettingsKey::CompactAt.choices()[5].1, "Near full");
+        assert_eq!(SettingsKey::CompactAt.label(), "Compact at");
+
+        let snapshot = settings
+            .apply(&mut handle, SettingsKey::CompactAt, "70")
+            .expect("save compact at");
+        assert_eq!(snapshot.value(SettingsKey::CompactAt), "70");
+        assert_eq!(handle.compaction_settings().threshold_percent, Some(70.0));
+        assert_eq!(handle.compaction_settings().trigger_tokens(), 54_443);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("JSON");
+        assert_eq!(raw["compaction"]["threshold_percent"], 70);
+        assert!(raw["compaction"].get("thresholdPercent").is_none());
+        assert_eq!(raw["compaction"]["reserveTokens"], 3210);
+        serde_json::from_value::<Config>(raw).expect("no duplicate aliases");
+    }
+
+    #[test]
+    fn compact_at_replaces_a_saved_token_threshold() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        std::fs::write(&path, r#"{"compaction":{"thresholdTokens":1000}}"#).expect("seed");
+        let mut handle = handle();
+        let config: Config =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("config");
+        let mut settings = SettingsController::new(config, path.clone(), &handle);
+        settings
+            .apply(&mut handle, SettingsKey::CompactAt, "70")
+            .expect("save");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("JSON");
+        assert!(raw["compaction"].get("thresholdTokens").is_none());
+        assert!(raw["compaction"].get("threshold_tokens").is_none());
+        assert_eq!(handle.compaction_settings().threshold_tokens, None);
+        assert_eq!(handle.compaction_settings().trigger_tokens(), 54_443);
+        assert_eq!(
+            settings
+                .config()
+                .compaction
+                .as_ref()
+                .unwrap()
+                .threshold_tokens,
+            None
+        );
+    }
+
+    #[test]
+    fn compact_auto_applies_a_value_the_ui_saved() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut handle = handle();
+        let mut settings = SettingsController::new(
+            Config::default(),
+            temp.path().join("settings.json"),
+            &handle,
+        );
+        let snapshot = settings.apply_compact_auto(&mut handle, Some(65), true);
+        assert_eq!(snapshot.value(SettingsKey::CompactAt), "65");
+        assert_eq!(handle.compaction_settings().threshold_percent, Some(65.0));
+        assert!(handle.compaction_settings().enabled);
+        let snapshot = settings.apply_compact_auto(&mut handle, None, false);
+        assert!(!snapshot.auto_compaction);
+        assert_eq!(handle.compaction_settings().threshold_percent, Some(65.0));
+        assert_eq!(
+            compact_auto_patch(Some(65), true).expect("patch"),
+            serde_json::json!({"compaction": {
+                "threshold_percent": 65, "thresholdPercent": null,
+                "threshold_tokens": null, "thresholdTokens": null, "enabled": true,
+            }})
+        );
     }
 
     #[test]
