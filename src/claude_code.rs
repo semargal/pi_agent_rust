@@ -48,6 +48,11 @@ pub fn bundle_dir(global_dir: &Path) -> PathBuf {
         .join(bundle_id())
 }
 
+/// The bridge of this build's copy. `providers::claude_code` starts it.
+pub(crate) fn bridge_path(global_dir: &Path) -> PathBuf {
+    bundle_dir(global_dir).join(HELPERS[0].0)
+}
+
 /// Write the bundled files (atomically, private) and return the extension
 /// path. Files that already hold the right bytes are left alone.
 pub fn materialize(global_dir: &Path) -> std::io::Result<PathBuf> {

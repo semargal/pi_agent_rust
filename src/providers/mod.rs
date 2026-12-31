@@ -31,6 +31,7 @@ use url::Url;
 pub mod anthropic;
 pub mod azure;
 pub mod bedrock;
+mod claude_code;
 pub mod cohere;
 pub mod copilot;
 pub mod cursor;
@@ -1372,6 +1373,10 @@ fn create_transport_provider(
         })?;
         let mut model = entry.model.clone();
         model.provider = provider_id;
+        if model.base_url == claude_code::BASE_URL {
+            let bridge = crate::claude_code::bridge_path(&crate::config::Config::global_dir());
+            return Ok(Arc::new(claude_code::ClaudeCodeProvider::new(model, bridge)));
+        }
         return Ok(Arc::new(ExtensionStreamSimpleProvider::new(model, runtime)));
     }
 

@@ -8,6 +8,7 @@ const PART = 1024 * 1024;
 const here = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
 const helper = here.slice(0, here.lastIndexOf("/") + 1) + "bridge.mjs";
 
+// rpi itself answers the turns of the agent (src/providers/claude_code.rs). This is for other extensions.
 function streamSimple(model, context, options = {}) {
   const stream = createAssistantMessageEventStream();
   let done = false;
@@ -83,6 +84,6 @@ export default async function claudeCode(pi) {
     pi.on("session_start",(_,ctx)=>ctx.ui.notify("Claude Code unavailable. "+why,"warning"));
     return;
   }
-  pi.registerProvider(provider,{name:"Claude Code (subscription)",api,apiKey:"external-process",baseUrl:"process://claude-code",models,streamSimple});
+  pi.registerProvider(provider,{name:"Claude Code (subscription)",api,apiKey:"external-process",baseUrl:"process://claude-code/bundled",models,streamSimple});
   registerApiProvider({api,stream:streamSimple,streamSimple},provider);
 }

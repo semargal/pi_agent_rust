@@ -49,11 +49,12 @@ function block(b) {
   }
   if (b?.type === "toolCall") return {type:"toolCall",id:String(b.id ?? ""),name:String(b.name ?? ""),arguments:plain(b.arguments) ? b.arguments : {}};
 }
-function rpiAdapter() {
+// `lean`: rpi builds the partial message itself. A copy of it in each event costs the square of the answer.
+function rpiAdapter(lean) {
   const mine = [];
   const message = (m, content, stopReason, errorMessage) => ({content, api:String(m?.api ?? "claude-code-stream-json"), provider:String(m?.provider ?? "claude-code"),
     model:String(m?.model ?? ""), usage:usageOf(m?.usage), stopReason, ...(errorMessage ? {errorMessage} : {}), timestamp:uint(m?.timestamp) || Date.now()});
-  const snap = m => message(m, structuredClone(mine), "stop");
+  const snap = m => lean ? undefined : message(m, structuredClone(mine), "stop");
   const failed = (m, reason, text) => [{type:"error",reason,error:message(m, structuredClone(mine).filter(b => b.type !== "toolCall"), reason, text || "Claude Code request failed.")}];
   return ev => {
     const m = ev.partial ?? ev.message ?? ev.error;
@@ -75,7 +76,11 @@ function rpiAdapter() {
     if (!["text","thinking","toolcall"].includes(kind) || !["start","delta","end"].includes(phase) || !Number.isInteger(idx)) return [];
     for (let j = 0; j < idx; j++) mine[j] ??= block(m.content?.[j]) ?? {type:"text",text:""};
     const lib = m.content?.[idx];
-    if (lib?.type === "thinking" && lib.redacted) { mine[idx] = block(lib); return []; }
+    if (lib?.type === "thinking" && lib.redacted) {
+      mine[idx] = block(lib);
+      // Keep the index: rpi adds a block only at the end of its own list.
+      return lean && phase !== "delta" ? [{type:ev.type,contentIndex:idx,...(phase === "end" ? {content:""} : {})}] : [];
+    }
     if (phase === "start") mine[idx] = kind === "text" ? {type:"text",text:""} : kind === "thinking" ? {type:"thinking",thinking:""} : {...block({...lib,arguments:{}})};
     else if (!mine[idx]) return [];
     else if (phase === "delta") { if (kind === "text") mine[idx].text += ev.delta; else if (kind === "thinking") mine[idx].thinking += ev.delta; }
@@ -86,6 +91,7 @@ function rpiAdapter() {
     if (phase === "delta") out.delta = ev.delta;
     if (kind === "text" && phase === "end") out.content = mine[idx].text;
     if (kind === "thinking" && phase === "end") out.content = mine[idx].thinking;
+    if (lean && kind === "toolcall" && phase === "start") Object.assign(out, {id:mine[idx].id,name:mine[idx].name});
     if (kind === "toolcall" && phase === "end") out.toolCall = structuredClone(mine[idx]);
     return [out];
   };
@@ -113,7 +119,7 @@ if (process.argv[2] === "refresh") {
     id,name,reasoning,input,cost,contextWindow,maxTokens,
     ...(thinkingLevelMap ? {thinkingLevelMap:{minimal:null,xhigh:null,max:null,...thinkingLevelMap}} : {})
   })));
-} else if (process.argv[2] === "turn") {
+} else if (process.argv[2] === "turn" || process.argv[2] === "turn-lean") {
   const controller = new AbortController();
   // abort kills the claude process group; exit anyway if it hangs.
   const stop = () => { controller.abort(); setTimeout(()=>process.exit(143),3000).unref(); };
@@ -130,7 +136,7 @@ if (process.argv[2] === "refresh") {
     maxTokens:model.maxTokens,
     signal:controller.signal, cacheRetention:"none", env:process.env
   });
-  const adapt = rpiAdapter();
+  const adapt = rpiAdapter(process.argv[2] === "turn-lean");
   for await (const event of stream) for (const out of adapt(event)) emit(out);
 } else {
   throw Error("Unsupported operation");
