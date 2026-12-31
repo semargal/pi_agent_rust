@@ -3079,8 +3079,8 @@ fn env_keys_for_provider(provider: &str) -> &'static [&'static str] {
 fn resolve_external_provider_api_key(provider: &str) -> Option<String> {
     let canonical = canonical_provider_id(provider).unwrap_or(provider);
     match canonical {
-        "anthropic" => read_external_claude_access_token()
-            .map(|token| mark_anthropic_oauth_bearer_token(&token)),
+        // Not the login of Claude Code: the API can refuse it with HTTP 429 outside
+        // of the CLI. The bundled `claude-code` provider runs the CLI instead.
         // Keep OpenAI API-key auth distinct from Codex OAuth token auth.
         // Codex access tokens are only valid on Codex-specific routes.
         "openai" => read_external_codex_openai_api_key(),
@@ -3105,9 +3105,6 @@ fn resolve_external_provider_api_key(provider: &str) -> Option<String> {
 pub fn external_setup_source(provider: &str) -> Option<&'static str> {
     let canonical = canonical_provider_id(provider).unwrap_or(provider);
     match canonical {
-        "anthropic" if read_external_claude_access_token().is_some() => {
-            Some("Claude Code (~/.claude/.credentials.json)")
-        }
         "openai" if read_external_codex_openai_api_key().is_some() => {
             Some("Codex (~/.codex/auth.json)")
         }
@@ -3140,18 +3137,6 @@ pub fn external_setup_source(provider: &str) -> Option<&'static str> {
 fn read_external_json(path: &Path) -> Option<serde_json::Value> {
     let content = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
-}
-
-fn read_external_claude_access_token() -> Option<String> {
-    let path = home_dir()?.join(".claude").join(".credentials.json");
-    let value = read_external_json(&path)?;
-    let token = value
-        .get("claudeAiOauth")
-        .and_then(|oauth| oauth.get("accessToken"))
-        .and_then(serde_json::Value::as_str)?
-        .trim()
-        .to_string();
-    if token.is_empty() { None } else { Some(token) }
 }
 
 fn read_external_codex_auth() -> Option<serde_json::Value> {
