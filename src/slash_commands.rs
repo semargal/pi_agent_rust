@@ -15,6 +15,7 @@ pub const UI_ONLY_COMMANDS: &[&str] = &[
     "open",
     "pin",
     "plan-review",
+    "provider",
     "queue",
     "reload-plugins",
     "rename",

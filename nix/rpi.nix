@@ -7,6 +7,7 @@
   fd,
   ripgrep,
   wl-clipboard,
+  nodejs,
   pi,
   # Written to settings.json once, when the user has none.
   settings ? { },
@@ -21,6 +22,8 @@ writeShellApplication {
       fd
       ripgrep
       wl-clipboard
+      # The Claude Code provider runs its bridge with it.
+      nodejs
     ];
     RPI_SEED = lib.optionalString (settings != { }) (
       toString (writeText "rpi-settings.json" (builtins.toJSON settings))

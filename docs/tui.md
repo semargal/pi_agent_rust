@@ -93,6 +93,7 @@ check the full `pi --version` output, including the commit hash.
 | `/logout [provider]` | Remove stored OAuth credentials. |
 | `/clear` (`/cls`) | Clear conversation view/history. |
 | `/model [id|provider/id]` (`/m`, `/models`) | Show or change the current model. |
+| `/provider [name]` | List the providers and open the models of one. Turns on the bundled Claude Code provider when it is off, or says what is missing. FrankenTUI only. |
 | `/thinking [level]` (`/think`, `/t`, `/effort`) | Set thinking level (`off|minimal|low|medium|high|xhigh|max`). |
 | `/scoped-models [patterns\|clear]` (`/scoped`) | Show or set model patterns used for Ctrl+P cycling. |
 | `/history` (`/hist`) | Show input history. |

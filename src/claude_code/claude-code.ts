@@ -3,7 +3,7 @@ import { createAssistantMessageEventStream, registerApiProvider } from "@earendi
 
 const provider = "claude-code";
 const api = "claude-code-stream-json";
-// rpi writes bridge.mjs next to this file.
+// rpi writes bridge.mjs and its parts next to this file.
 const here = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
 const helper = here.slice(0, here.lastIndexOf("/") + 1) + "bridge.mjs";
 
@@ -22,7 +22,7 @@ function streamSimple(model, context, options = {}) {
     stream.end();
   };
   try {
-    const child = spawn("node", ["--experimental-transform-types",helper,"turn"],{
+    const child = spawn("node", [helper,"turn"],{
       stdio:["pipe","pipe","pipe"]
     });
     let buffer = "", err = "";
@@ -51,7 +51,7 @@ function streamSimple(model, context, options = {}) {
     });
     child.on("close",code=>{
       options.signal?.removeEventListener?.("abort",abort);
-      if(!done) fail(err.trim()||"Claude Code helper closed before completion (exit "+code+"). Check Pi and Claude Code installation.");
+      if(!done) fail(err.trim()||"Claude Code helper closed before completion (exit "+code+"). Check the Claude Code installation.");
     });
     if (options.signal?.aborted) abort();
     else child.stdin.end(JSON.stringify({id:model.id,context,reasoning:options.reasoning}));
@@ -61,9 +61,10 @@ function streamSimple(model, context, options = {}) {
 
 export default async function claudeCode(pi) {
   let models;
-  let why = "Refresh discovery in Pi.";
+  let why = "No models.";
   try {
-    const result = await pi.exec("node",[helper,"catalog"],{timeout:5000});
+    // The first run asks `claude` for its models, which takes seconds; later runs read a file.
+    const result = await pi.exec("node",[helper,"catalog"],{timeout:25000});
     if (result.code === 0) models = JSON.parse(result.stdout);
     else why = (result.stderr||"").trim().split("\n").pop() || why;
   } catch (e) { why = String(e?.message||e); }

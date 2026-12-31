@@ -595,9 +595,8 @@ Legacy aliases: `steeringMode`, `followUpMode`.
   small request to your model after each answer. Alias: `promptSuggestions`.
 - `claude_code_provider` (bool): load the bundled Claude Code provider, so you
   can use your Claude subscription as a model provider. Default `false`. It
-  needs `claude` (logged in), `node`, and an installed Pi with its
-  `pi-claude-code` package and model cache. Set `PI_CLAUDE_PI_DIR` if Pi is
-  not in `~/.pi/agent`. rpi installs nothing. If you already have your own
+  needs `claude` (logged in) and `node`. rpi brings the rest; no Pi install is
+  used. If you already have your own
   extension that registers the provider `claude-code`, yours is used and the
   bundled one is not loaded. Alias: `claudeCodeProvider`.
 - `options_offered` (u32): the version of the first-start screen you have seen.
@@ -636,7 +635,7 @@ Change the same options at any time with `/settings`: "Input keys", "Suggest
 next message" and "Claude subscription". Changes work at once. Helix on starts
 in insert mode and keeps your draft. Suggestions off cancels a running request.
 Turning Claude on loads it with a reload when that is safe, or tells you to
-restart. If `node`, the Pi folder or the `pi-claude-code` package is missing,
+restart. If `claude` or `node` is missing,
 the message names it and how to install it. Turning Claude off deletes nothing.
 These three choices go to your own settings file (or the file from
 `PI_CONFIG_PATH`), never to a project file.

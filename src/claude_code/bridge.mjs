@@ -1,31 +1,35 @@
 // Keep subscription authentication and the native protocol inside the official Claude Code CLI.
-import {existsSync,readFileSync} from "node:fs";
-import {homedir} from "node:os";
+import {readFileSync,renameSync,statSync,writeFileSync} from "node:fs";
+import {spawn} from "node:child_process";
 import {dirname,join} from "node:path";
-import {pathToFileURL} from "node:url";
-import {registerHooks} from "node:module";
+import {fileURLToPath} from "node:url";
+import {CLAUDE_CODE_MODELS,discoverClaudeModels,modelFromDiscovery,normalizeContext,streamClaudeCode} from "./pi-claude-code.mjs";
 
-// PI_CLAUDE_PI_DIR lets tests point at a missing or fake Pi install.
-const dir = process.env.PI_CLAUDE_PI_DIR || join(homedir(), ".pi/agent");
+const self = fileURLToPath(import.meta.url);
 const fatal = msg => { process.stderr.write("Claude Code adapter: "+msg+"\n"); process.exit(2); };
-const need = (path, what, hint) => { if (!existsSync(path)) fatal(what+" not found at "+path+". "+hint); return path; };
-const pkg = "git/github.com/earendil-works/pi-claude-code/src/stream.ts";
-need(dir, "Pi agent folder", "Install Pi and the pi-claude-code package, or set PI_CLAUDE_PI_DIR.");
-const store = need(join(dir,"models-store.json"), "Pi model cache", "Run Pi once and refresh Claude Code discovery.");
-let cache;
-try { cache = JSON.parse(readFileSync(store, "utf8")); } catch (e) { fatal("Pi model cache is not valid JSON ("+e.message+")."); }
-const models = cache["claude-code"]?.models?.filter(m =>
-  m.provider === "claude-code" && /^[-.a-z0-9]+$/i.test(m.id) && m.contextWindow > 0 && m.maxTokens > 0
-) ?? [];
+
+// `claude` needs seconds to list its models, so the list is kept beside this file.
+const store = join(dirname(self),"models.json");
+const DAY = 24*60*60*1000;
+const readRows = () => { try { const rows = JSON.parse(readFileSync(store,"utf8")); return Array.isArray(rows) && rows.length ? rows : undefined; } catch { return undefined; } };
+const discover = async () => {
+  const rows = await discoverClaudeModels(process.env);
+  const temp = store+"."+process.pid;
+  writeFileSync(temp,JSON.stringify(rows),{mode:0o600});
+  renameSync(temp,store);
+  return rows;
+};
 // The package guesses 200000/64000 for models it does not know; platform.claude.com/docs models overview lists these two at 1M/128K with thinking always on.
 const known = {"claude-opus-5-6":"Claude Opus 5.6","claude-sonnet-5-6":"Claude Sonnet 5.6"};
-for (const [i,m] of models.entries()) {
-  if (known[m.id] && m.contextWindow === 200000 && m.maxTokens === 64000) {
-    models[i] = {...m, name:known[m.id], contextWindow:1000000, maxTokens:128000, thinkingLevelMap:{...m.thinkingLevelMap, off:null}};
-  }
-}
-if (!models.length) fatal("No cached Claude Code models. Refresh Claude Code discovery in Pi.");
-const emit = data => process.stdout.write(JSON.stringify(data)+"\n");
+const catalog = rows => {
+  const models = rows ? rows.map(modelFromDiscovery) : CLAUDE_CODE_MODELS;
+  return [...new Map(models.map(m => [m.id,m])).values()].map(m =>
+    known[m.id] && m.contextWindow === 200000 && m.maxTokens === 64000
+      ? {...m, name:known[m.id], contextWindow:1000000, maxTokens:128000, thinkingLevelMap:{...m.thinkingLevelMap, off:null}} : m);
+};
+// ASCII only: rpi decodes each pipe chunk alone, so a split UTF-8 character would change the text.
+const ascii = s => s.replace(/[\u0080-\uffff]/g, c => "\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
+const emit = data => process.stdout.write(ascii(JSON.stringify(data))+"\n");
 
 // rpi checks every event strictly (src/providers/extension_stream.rs, extension_stream/blocks.rs, model.rs).
 // The package streams one shared, mutating message with stopReason "pending", so rebuild a valid snapshot per event.
@@ -95,25 +99,21 @@ function fromRpi(context) {
   })};
 }
 
-if (process.argv[2] === "catalog") {
-  emit(models.map(({id,name,reasoning,input,cost,contextWindow,maxTokens,thinkingLevelMap}) => ({
+if (process.argv[2] === "refresh") {
+  await discover();
+} else if (process.argv[2] === "catalog") {
+  let rows = readRows();
+  if (!rows) {
+    // Not logged in or no answer: the built-in list still lets a turn say why.
+    rows = await discover().catch(e => /not installed/.test(e?.message) ? fatal(e.message) : undefined);
+  } else if (Date.now()-statSync(store).mtimeMs > DAY) {
+    spawn(process.execPath,[self,"refresh"],{detached:true,stdio:"ignore"}).unref();
+  }
+  emit(catalog(rows).map(({id,name,reasoning,input,cost,contextWindow,maxTokens,thinkingLevelMap}) => ({
     id,name,reasoning,input,cost,contextWindow,maxTokens,
     ...(thinkingLevelMap ? {thinkingLevelMap:{minimal:null,xhigh:null,max:null,...thinkingLevelMap}} : {})
   })));
 } else if (process.argv[2] === "turn") {
-  const version = readFileSync(need(join(dir,"install/current-version"),"Pi install version file","Install Pi."),"utf8").trim();
-  if (!/^[\w.-]+$/.test(version)) throw Error("Invalid Pi installation version");
-  const resolver = pathToFileURL(join(dir,"install/releases",version,"index.mjs")).href;
-  registerHooks({resolve(id,ctx,next){
-    if (id==="@earendil-works/pi-ai" || id.startsWith("@earendil-works/pi-ai/")) {
-      return next(id,{...ctx,parentURL:resolver});
-    }
-    return next(id,ctx);
-  }});
-  const {normalizeContext} = await import("@earendil-works/pi-ai");
-  need(join(dir,pkg),"pi-claude-code package","Install it in Pi: pi install git:github.com/earendil-works/pi-claude-code.");
-  const source = join(dir,dirname(pkg));
-  const {streamClaudeCode} = await import(pathToFileURL(join(source,"stream.ts")));
   const controller = new AbortController();
   // abort kills the claude process group; exit anyway if it hangs.
   const stop = () => { controller.abort(); setTimeout(()=>process.exit(143),3000).unref(); };
@@ -122,10 +122,12 @@ if (process.argv[2] === "catalog") {
   const chunks=[];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const {id,context,reasoning} = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const model = models.find(m=>m.id===id);
+  const model = catalog(readRows()).find(m=>m.id===id);
   if (!model) fatal("Claude Code model is absent from the current account catalog");
   const stream = streamClaudeCode(model,normalizeContext(fromRpi(context)),{
     reasoning:reasoning==="off"?undefined:reasoning,
+    // Without this, the CLI stops at 32000 tokens and a long reasoning ends as a stream error.
+    maxTokens:model.maxTokens,
     signal:controller.signal, cacheRetention:"none", env:process.env
   });
   const adapt = rpiAdapter();

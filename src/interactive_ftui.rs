@@ -78,6 +78,7 @@ mod info_commands;
 #[cfg(test)]
 mod mcp_refresh_tests;
 pub mod options;
+mod provider_command;
 mod queued_compaction;
 pub mod session_pins;
 mod settings;
@@ -1993,6 +1994,7 @@ impl PickerOverlay {
                 picker_model_matches(query, id, item, self.model_info.get(id))
             }
             PickerKind::Theme
+            | PickerKind::Provider
             | PickerKind::Settings
             | PickerKind::SettingValue(_)
             | PickerKind::FirstStart
@@ -2098,6 +2100,9 @@ enum PickerKind {
     /// Model picker (`/model` with no arguments): items are
     /// `provider/model-id` strings; selection routes `UiCommand::SetModel`.
     Model,
+    /// Provider picker (`/provider`): values are provider ids; selection
+    /// opens the models of the provider or turns it on.
+    Provider,
     /// Session picker (`/resume`): items are display labels, values are
     /// session file paths; selection routes `UiCommand::ResumeSession`.
     Session,
@@ -2789,6 +2794,8 @@ pub struct PiFtuiModel {
     /// Last driver-confirmed preferences; never updated optimistically.
     settings_snapshot: Option<SettingsSnapshot>,
     settings_pending: bool,
+    /// The pending settings change comes from `/provider`.
+    provider_switch: bool,
     /// The options screen still owed to this run. Taken when it is closed, so
     /// it never returns; the driver records that it was offered.
     first_start: Option<options::Offer>,
@@ -3417,6 +3424,7 @@ impl PiFtuiModel {
             settings_snapshot: None,
             first_start: None,
             settings_pending: false,
+            provider_switch: false,
             available_models: Vec::new(),
             model_names: HashMap::new(),
             model_info: Arc::default(),
@@ -5739,7 +5747,10 @@ impl PiFtuiModel {
                     self.render_cache.borrow_mut().clear();
                 }
                 self.settings_snapshot = Some(snapshot);
-                if self.state == AgentUiState::Ready
+                // `/provider` saves a setting too, but its answer is a note.
+                let from_provider = std::mem::take(&mut self.provider_switch);
+                if !from_provider
+                    && self.state == AgentUiState::Ready
                     && !self.handoff_in_progress()
                     && self.compaction_request.is_none()
                     && !self.browser_request_active()
@@ -6901,7 +6912,29 @@ impl PiFtuiModel {
             self.route_model_command(rest.trim());
             return true;
         }
+        if token.eq_ignore_ascii_case("/provider") {
+            self.route_provider_command(rest.trim());
+            return true;
+        }
         self.route_slash_command_tail(clean)
+    }
+
+    fn open_model_picker(&mut self, models: Vec<String>, query: &str) {
+        // Rows show the display name beside the identity (GH #214); the
+        // value, which is what switching parses, stays `provider/model-id`.
+        let rows = models
+            .iter()
+            .map(|id| match self.model_names.get(id) {
+                Some(name) if !name.trim().is_empty() && name != id => {
+                    format!("{id} · {}", sanitize(name.trim()))
+                }
+                _ => id.clone(),
+            })
+            .collect();
+        let mut picker = PickerOverlay::new("Model", rows, models, PickerKind::Model);
+        picker.model_info = Arc::clone(&self.model_info);
+        picker.push_query_str(query);
+        self.picker = Some(picker);
     }
 
     /// `/model` handling: bare opens the picker, `provider/model` switches.
@@ -6921,28 +6954,7 @@ impl PiFtuiModel {
                         String::from("no models available; use /model <provider>/<model>"),
                     );
                 } else {
-                    // Rows show the display name beside the identity (GH
-                    // #214); the value, which is what switching parses,
-                    // stays `provider/model-id`.
-                    let rows = self
-                        .available_models
-                        .iter()
-                        .map(|id| match self.model_names.get(id) {
-                            Some(name) if !name.trim().is_empty() && name != id => {
-                                format!("{id} · {}", sanitize(name.trim()))
-                            }
-                            _ => id.clone(),
-                        })
-                        .collect();
-                    let mut picker = PickerOverlay::new(
-                        "Model",
-                        rows,
-                        self.available_models.clone(),
-                        PickerKind::Model,
-                    );
-                    picker.model_info = Arc::clone(&self.model_info);
-                    picker.push_query_str(spec);
-                    self.picker = Some(picker);
+                    self.open_model_picker(self.available_models.clone(), spec);
                 }
             } else {
                 match resolve_model_selector(&self.available_models, spec) {
@@ -7314,7 +7326,7 @@ impl PiFtuiModel {
             self.push_entry(
                 EntryRole::System,
                 String::from(
-                    "pi commands: /model or /switch [model[:level]], /queue <message>, /resume, /new, \
+                    "pi commands: /model or /switch [model[:level]], /provider [name], /queue <message>, /resume, /new, \
                      /session, /name <name>, /plan, /goal status, /compact [shake|aggressive] [focus], /tree, /undo [n], /redo [n], \
                      /export [path], /copy [code|cmd|link], /dump, /pin, /delete, /share, /tan <task>, /usage, /mcp, \
                      /add-dir <dir>, /remove-dir <dir>, /crash [list|show|delete], \
@@ -7911,6 +7923,7 @@ impl PiFtuiModel {
                 });
             }
             PickerKind::Theme => self.choose_theme(choice),
+            PickerKind::Provider => self.choose_provider(choice),
             PickerKind::Model => {
                 if let Some((provider, model)) = choice.split_once('/') {
                     self.push_entry(
@@ -8124,6 +8137,7 @@ impl PiFtuiModel {
             .is_none_or(|tx| tx.send(command).is_err())
         {
             self.settings_pending = false;
+            self.provider_switch = false;
             self.busy = None;
             self.push_entry(
                 EntryRole::Error,
@@ -31443,6 +31457,69 @@ mod tests {
         // PageUp jumps back toward top
         sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
         assert_eq!(sim.model().picker.as_ref().unwrap().selected, 0);
+    }
+
+    fn provider_command_sim(models: &[&str]) -> (Sim, mpsc::Receiver<UiCommand>) {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
+        let models = models.iter().map(ToString::to_string).collect();
+        let model = PiFtuiModel::new(rx)
+            .with_submit_channel(submit_tx)
+            .with_available_models(models);
+        (sim_of(model), submit_rx)
+    }
+
+    #[test]
+    fn provider_command_leads_to_the_models_of_the_chosen_provider() {
+        let (mut sim, submit_rx) =
+            provider_command_sim(&["openai/gpt-5", "deepseek/v4", "deepseek/v4-pro"]);
+        run_command(&mut sim, "/provider");
+        let picker = sim.model().picker.as_ref().expect("providers");
+        assert_eq!(picker.kind, PickerKind::Provider);
+        assert_eq!(picker.values, ["deepseek", "openai", "claude-code"]);
+        enter(&mut sim);
+        let picker = sim.model().picker.as_ref().expect("models");
+        assert_eq!(picker.kind, PickerKind::Model);
+        assert_eq!(picker.values, ["deepseek/v4", "deepseek/v4-pro"]);
+        enter(&mut sim);
+        assert_eq!(
+            submit_rx.try_recv().expect("switch"),
+            UiCommand::SetModel {
+                provider: String::from("deepseek"),
+                model: String::from("v4"),
+                thinking: None,
+            }
+        );
+    }
+
+    /// The driver answers with a note, so the settings list must not cover it.
+    #[test]
+    fn provider_command_turns_on_the_claude_code_provider() {
+        let (mut sim, submit_rx) = provider_command_sim(&[]);
+        run_command(&mut sim, "/provider claude-code");
+        assert_eq!(
+            submit_rx.try_recv().expect("save request"),
+            UiCommand::SetSetting {
+                key: SettingsKey::ClaudeProvider,
+                value: String::from("on"),
+            }
+        );
+        sim.send(PiFtuiMsg::Agent(PiMsg::Settings {
+            snapshot: settings_snapshot_fixture(),
+            changed: Some(SettingsKey::ClaudeProvider),
+        }));
+        assert!(sim.model().picker.is_none());
+        assert!(!sim.model().settings_pending);
+    }
+
+    #[test]
+    fn provider_command_explains_an_unknown_provider() {
+        let (mut sim, submit_rx) = provider_command_sim(&["openai/gpt-5"]);
+        run_command(&mut sim, "/provider nobody");
+        let last = sim.model().transcript.last().expect("note");
+        assert_eq!(last.role, EntryRole::Error);
+        assert!(last.text.contains("/login nobody"), "{}", last.text);
+        assert!(submit_rx.try_recv().is_err());
     }
 
     /// GH #214: the picker row shows a model's display name, but what the

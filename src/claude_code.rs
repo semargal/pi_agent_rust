@@ -1,9 +1,9 @@
 //! The bundled Claude Code (subscription) provider.
 //!
-//! Two files ship inside the binary: an extension and the bridge it starts
-//! with `node`. The bridge uses an installed Pi, its `pi-claude-code` package
-//! and the official `claude` CLI, so rpi keeps no credentials and no protocol
-//! of its own. When the `claude_code_provider` setting is on, rpi writes its
+//! The files ship inside the binary: an extension, the bridge it starts with
+//! `node`, and a bundle of pi-claude-code that speaks the protocol of the
+//! official `claude` CLI. No Pi install is needed, and rpi keeps no credentials.
+//! When the `claude_code_provider` setting is on, rpi writes its
 //! own copy to a folder under the global dir and loads it through the normal
 //! extension path, with the normal policy. The user's `extensions/` files are
 //! never touched.
@@ -18,21 +18,25 @@ use sha2::{Digest, Sha256};
 pub const PROVIDER_ID: &str = "claude-code";
 
 const EXTENSION_NAME: &str = "claude-code.ts";
-const BRIDGE_NAME: &str = "bridge.mjs";
 const EXTENSION_SOURCE: &str = include_str!("claude_code/claude-code.ts");
-const BRIDGE_SOURCE: &str = include_str!("claude_code/bridge.mjs");
-
-/// Where the bridge looks inside the Pi folder (same paths as `bridge.mjs`).
-const PI_PACKAGE: &str = "git/github.com/earendil-works/pi-claude-code/src/stream.ts";
-const PI_MODEL_CACHE: &str = "models-store.json";
-const PI_VERSION_FILE: &str = "install/current-version";
+/// The files that must lie beside the extension.
+const HELPERS: [(&str, &str); 3] = [
+    ("bridge.mjs", include_str!("claude_code/bridge.mjs")),
+    (
+        "pi-claude-code.mjs",
+        include_str!("claude_code/pi-claude-code.mjs"),
+    ),
+    ("inert-mcp.mjs", include_str!("claude_code/inert-mcp.mjs")),
+];
 
 /// Short content hash: a new rpi with new files gets a new folder.
 fn bundle_id() -> String {
     let mut hash = Sha256::new();
     hash.update(EXTENSION_SOURCE.as_bytes());
-    hash.update([0]);
-    hash.update(BRIDGE_SOURCE.as_bytes());
+    for (_, source) in HELPERS {
+        hash.update([0]);
+        hash.update(source.as_bytes());
+    }
     crate::package_manager::hex_encode(&hash.finalize())[..16].to_string()
 }
 
@@ -49,7 +53,9 @@ pub fn bundle_dir(global_dir: &Path) -> PathBuf {
 pub fn materialize(global_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = bundle_dir(global_dir);
     create_private_dir(&dir)?;
-    write_private(&dir.join(BRIDGE_NAME), BRIDGE_SOURCE)?;
+    for (name, source) in HELPERS {
+        write_private(&dir.join(name), source)?;
+    }
     let extension = dir.join(EXTENSION_NAME);
     write_private(&extension, EXTENSION_SOURCE)?;
     Ok(extension)
@@ -181,49 +187,14 @@ pub fn with_bundle_for_run(
     with_bundle(paths, true, global_dir)
 }
 
-/// One thing the bridge needs and cannot find.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Missing {
-    Node,
-    PiFolder(PathBuf),
-    ModelCache(PathBuf),
-    PiInstall(PathBuf),
-    Package(PathBuf),
-}
-
-impl Missing {
-    /// What is missing and how to fix it (the bridge's own wording).
-    pub fn text(&self) -> String {
-        match self {
-            Self::Node => String::from("`node` is not on PATH. Install Node.js."),
-            Self::PiFolder(path) => format!(
-                "Pi agent folder not found at {}. Install Pi and the pi-claude-code package, or set PI_CLAUDE_PI_DIR.",
-                path.display()
-            ),
-            Self::ModelCache(path) => format!(
-                "Pi model cache not found at {}. Run Pi once and refresh Claude Code discovery.",
-                path.display()
-            ),
-            Self::PiInstall(path) => format!(
-                "Pi install version file not found at {}. Install Pi.",
-                path.display()
-            ),
-            Self::Package(path) => format!(
-                "pi-claude-code package not found at {}. Install it in Pi: pi install git:github.com/earendil-works/pi-claude-code.",
-                path.display()
-            ),
-        }
-    }
-}
-
 /// What a cheap look at this machine found. No network, no credentials,
 /// no model run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
     /// The `claude` CLI is on PATH.
     pub claude: bool,
-    /// Parts the bridge needs that are not there.
-    pub missing: Vec<Missing>,
+    /// `node`, which runs the bridge, is on PATH.
+    pub node: bool,
 }
 
 impl Detection {
@@ -234,18 +205,18 @@ impl Detection {
 
     /// Everything is there.
     pub fn ready(&self) -> bool {
-        self.claude && self.missing.is_empty()
+        self.claude && self.node
     }
 
     /// The text that names every missing part, or `None` when ready.
     pub fn problem(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.claude {
-            parts.push(String::from(
-                "`claude` is not on PATH. Install Claude Code and log in.",
-            ));
+            parts.push("`claude` is not on PATH. Install Claude Code and log in.");
         }
-        parts.extend(self.missing.iter().map(Missing::text));
+        if !self.node {
+            parts.push("`node` is not on PATH. Install Node.js.");
+        }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 }
@@ -271,51 +242,17 @@ fn on_path(name: &str, path_var: Option<&OsStr>) -> bool {
     })
 }
 
-/// The Pi folder the bridge reads: `PI_CLAUDE_PI_DIR`, else `.pi/agent`
-/// under the home folder.
-pub fn pi_dir(override_dir: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
-    override_dir.map_or_else(
-        || home.unwrap_or_else(|| Path::new(".")).join(".pi/agent"),
-        PathBuf::from,
-    )
-}
-
-/// Look for `claude`, `node` and the Pi parts, given the environment.
-pub fn detect(path_var: Option<&OsStr>, pi_dir: &Path) -> Detection {
-    let mut missing = Vec::new();
-    if !on_path("node", path_var) {
-        missing.push(Missing::Node);
-    }
-    if pi_dir.is_dir() {
-        let cache = pi_dir.join(PI_MODEL_CACHE);
-        if !cache.is_file() {
-            missing.push(Missing::ModelCache(cache));
-        }
-        let version = pi_dir.join(PI_VERSION_FILE);
-        if !version.is_file() {
-            missing.push(Missing::PiInstall(version));
-        }
-        let package = pi_dir.join(PI_PACKAGE);
-        if !package.is_file() {
-            missing.push(Missing::Package(package));
-        }
-    } else {
-        missing.push(Missing::PiFolder(pi_dir.to_path_buf()));
-    }
+/// Look for `claude` and `node`.
+pub fn detect(path_var: Option<&OsStr>) -> Detection {
     Detection {
         claude: on_path("claude", path_var),
-        missing,
+        node: on_path("node", path_var),
     }
 }
 
 /// `detect` on the real environment.
 pub fn detect_from_env() -> Detection {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let dir = pi_dir(
-        std::env::var_os("PI_CLAUDE_PI_DIR").as_deref(),
-        home.as_deref(),
-    );
-    detect(std::env::var_os("PATH").as_deref(), &dir)
+    detect(std::env::var_os("PATH").as_deref())
 }
 
 #[cfg(test)]
@@ -352,7 +289,7 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
     }
 
     #[test]
-    fn the_copy_has_both_files_side_by_side_and_the_extension_finds_its_bridge() {
+    fn the_copy_has_all_files_side_by_side_and_the_extension_finds_its_bridge() {
         let temp = tempfile::tempdir().expect("tempdir");
         let extension = materialize(temp.path()).expect("write copy");
         let dir = extension.parent().expect("folder");
@@ -360,10 +297,9 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
             std::fs::read_to_string(&extension).unwrap(),
             EXTENSION_SOURCE
         );
-        assert_eq!(
-            std::fs::read_to_string(dir.join(BRIDGE_NAME)).unwrap(),
-            BRIDGE_SOURCE
-        );
+        for (name, source) in HELPERS {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), source);
+        }
         assert!(dir.starts_with(temp.path().join("bundled")));
         assert!(EXTENSION_SOURCE.contains("import.meta.url"));
         assert!(!EXTENSION_SOURCE.contains("vendor/rpi-claude"));
@@ -387,7 +323,7 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(dir), 0o700);
         assert_eq!(mode(&extension), 0o600);
-        assert_eq!(mode(&dir.join(BRIDGE_NAME)), 0o600);
+        assert_eq!(mode(&dir.join(HELPERS[0].0)), 0o600);
     }
 
     #[test]
@@ -503,98 +439,40 @@ export default async function (pi) { pi.registerProvider(provider, {}); }"#;
         assert!(warning.expect("warning").contains("could not be prepared"));
     }
 
-    fn fake_machine(
-        root: &Path,
-        claude: bool,
-        node: bool,
-        pi: &[&str],
-    ) -> (std::ffi::OsString, PathBuf) {
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).expect("bin");
-        let make = |name: &str| {
-            let file = bin.join(name);
-            std::fs::write(&file, "#!/bin/sh\n").expect("tool");
+    /// A folder with these programs, as a PATH.
+    fn fake_path(root: &Path, programs: &[&str]) -> std::ffi::OsString {
+        for name in programs {
+            let file = root.join(name);
+            std::fs::write(&file, "#!/bin/sh\n").expect("program");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
                     .expect("mode");
             }
-        };
-        if claude {
-            make("claude");
         }
-        if node {
-            make("node");
-        }
-        let pi_dir = root.join("pi");
-        std::fs::create_dir_all(&pi_dir).expect("pi dir");
-        for part in pi {
-            let file = pi_dir.join(part);
-            std::fs::create_dir_all(file.parent().unwrap()).expect("part dir");
-            std::fs::write(file, "x").expect("part");
-        }
-        (bin.into_os_string(), pi_dir)
+        root.as_os_str().to_os_string()
     }
 
-    const ALL_PI: [&str; 3] = [PI_MODEL_CACHE, PI_VERSION_FILE, PI_PACKAGE];
-
     #[test]
-    fn a_complete_machine_is_ready() {
+    fn claude_and_node_are_all_the_provider_needs() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (path, pi) = fake_machine(temp.path(), true, true, &ALL_PI);
-        let found = detect(Some(&path), &pi);
+        let found = detect(Some(&fake_path(temp.path(), &["claude", "node"])));
         assert!(found.found() && found.ready());
         assert_eq!(found.problem(), None);
     }
 
     #[test]
-    fn no_claude_means_not_found() {
+    fn each_missing_program_is_named_with_its_fix() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (path, pi) = fake_machine(temp.path(), false, true, &ALL_PI);
-        let found = detect(Some(&path), &pi);
+        let found = detect(Some(&fake_path(temp.path(), &["claude"])));
+        assert!(found.found() && !found.ready());
+        assert!(found.problem().unwrap().contains("Install Node.js"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let found = detect(Some(&fake_path(temp.path(), &["node"])));
         assert!(!found.found() && !found.ready());
         assert!(found.problem().unwrap().contains("`claude` is not on PATH"));
-        assert!(!detect(None, &pi).found());
-    }
-
-    #[test]
-    fn claude_without_the_rest_names_each_missing_part_and_its_fix() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let (path, pi) = fake_machine(temp.path(), true, false, &[PI_VERSION_FILE]);
-        let found = detect(Some(&path), &pi);
-        assert!(found.found() && !found.ready());
-        let problem = found.problem().expect("problem");
-        assert!(problem.contains("Install Node.js"), "{problem}");
-        assert!(
-            problem.contains("refresh Claude Code discovery"),
-            "{problem}"
-        );
-        assert!(
-            problem.contains("pi install git:github.com/earendil-works/pi-claude-code"),
-            "{problem}"
-        );
-        assert!(
-            !problem.contains("Install Pi."),
-            "version file is there: {problem}"
-        );
-
-        let (path, _) = fake_machine(temp.path(), true, true, &[]);
-        let gone = temp.path().join("no-pi");
-        let found = detect(Some(&path), &gone);
-        assert_eq!(found.missing, vec![Missing::PiFolder(gone)]);
-        assert!(found.problem().unwrap().contains("PI_CLAUDE_PI_DIR"));
-    }
-
-    #[test]
-    fn the_pi_folder_follows_the_override_then_home() {
-        assert_eq!(
-            pi_dir(Some(OsStr::new("/x/pi")), Some(Path::new("/h"))),
-            PathBuf::from("/x/pi")
-        );
-        assert_eq!(
-            pi_dir(None, Some(Path::new("/h"))),
-            PathBuf::from("/h/.pi/agent")
-        );
+        assert!(!detect(None).found());
     }
 }

@@ -16,6 +16,15 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Choose the provider with `/provider`.**
+  The list shows every provider with models. Enter opens its models; the chosen one is the new default. The Claude subscription provider is in the list also when it is off: Enter turns it on, or says what is missing.
+
+- **The bundled Claude Code provider needs no Pi install.**
+  It needs only `claude` (logged in) and `node`. The list of models comes from `claude` and is refreshed once a day. Long answers no longer stop at 32,000 tokens.
+
+- **rpi no longer sends the login of Claude Code to the Anthropic API.**
+  The API can refuse it with HTTP 429. Use `/provider claude-code`, or log in to `anthropic` with `/login`.
+
 - **The context percent is right after a compaction.**
   The status row kept the size from before the compaction until the next answer. It now shows an estimate of the shortened conversation with the system prompt and the tools; the next answer brings the real size.
 
