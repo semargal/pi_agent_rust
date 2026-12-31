@@ -35,6 +35,10 @@ name = "chrome_tui_integration"
 path = "tests/chrome_tui_integration.rs"
 
 [[test]]
+name = "claude_code_turn"
+path = "tests/claude_code_turn.rs"
+
+[[test]]
 name = "doctor_broker_native"
 path = "tests/doctor_broker_native.rs"
 

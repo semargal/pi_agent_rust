@@ -3,6 +3,7 @@ import { createAssistantMessageEventStream, registerApiProvider } from "@earendi
 
 const provider = "claude-code";
 const api = "claude-code-stream-json";
+const PART = 1024 * 1024;
 // rpi writes bridge.mjs and its parts next to this file.
 const here = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
 const helper = here.slice(0, here.lastIndexOf("/") + 1) + "bridge.mjs";
@@ -54,7 +55,17 @@ function streamSimple(model, context, options = {}) {
       if(!done) fail(err.trim()||"Claude Code helper closed before completion (exit "+code+"). Check the Claude Code installation.");
     });
     if (options.signal?.aborted) abort();
-    else child.stdin.end(JSON.stringify({id:model.id,context,reasoning:options.reasoning}));
+    else {
+      // rpi queues at most 4 MB of input, and a long conversation is bigger: send it in parts.
+      const request = Buffer.from(JSON.stringify({id:model.id,context,reasoning:options.reasoning}));
+      const send = at => {
+        if (done) return;
+        if (at >= request.length) { child.stdin.end(); return; }
+        // On an error, "error" or "close" of the child says why.
+        child.stdin.write(request.subarray(at,at+PART), err => { if (!err) send(at+PART); });
+      };
+      send(0);
+    }
   } catch (err) {fail(err.message);}
   return stream;
 }

@@ -20,7 +20,7 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
   The list shows every provider with models. Enter opens its models; the chosen one is the new default. The Claude subscription provider is in the list also when it is off: Enter turns it on, or says what is missing.
 
 - **The bundled Claude Code provider needs no Pi install.**
-  It needs only `claude` (logged in) and `node`. The list of models comes from `claude` and is refreshed once a day. Long answers no longer stop at 32,000 tokens.
+  It needs only `claude` (logged in) and `node`. The list of models comes from `claude` and is refreshed once a day. Long answers no longer stop at 32,000 tokens. A conversation over 4 MB no longer ends with "stdin buffer limit exceeded".
 
 - **rpi no longer sends the login of Claude Code to the Anthropic API.**
   The API can refuse it with HTTP 429. Use `/provider claude-code`, or log in to `anthropic` with `/login`.

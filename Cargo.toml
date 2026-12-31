@@ -626,6 +626,11 @@ path = "tests/doctor_swarm_temp_dir_json.rs"
 required-features = ["program-tests"]
 
 [[test]]
+name = "claude_code_turn"
+path = "tests/claude_code_turn.rs"
+required-features = ["program-tests"]
+
+[[test]]
 name = "dropin_extension_ui_differential"
 path = "tests/dropin_extension_ui_differential.rs"
 required-features = ["program-tests"]
