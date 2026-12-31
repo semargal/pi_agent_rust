@@ -8426,8 +8426,9 @@ impl PiFtuiModel {
             CompactAuto::Off => (None, false),
             CompactAuto::Percent(percent) => (Some(u32::from(percent)), true),
         };
-        let saved = settings::compact_auto_patch(percent, enabled)
-            .and_then(|patch| crate::config::Config::patch_settings_to_path(&snapshot.path, patch));
+        let saved = settings::compact_auto_patch(percent, enabled).and_then(|patch| {
+            crate::config::Config::patch_settings_to_path(&snapshot.personal_path, patch)
+        });
         if let Err(err) = saved {
             self.push_entry(
                 EntryRole::Error,
@@ -23395,6 +23396,7 @@ mod tests {
     fn settings_snapshot_fixture() -> SettingsSnapshot {
         SettingsSnapshot {
             path: std::path::PathBuf::from("/workspace/.pi/settings.json"),
+            personal_path: std::path::PathBuf::from("/home/user/.pi/settings.json"),
             auto_retry: true,
             model_fallback: true,
             fallback_on: crate::failover::FallbackOn::Any,
@@ -23546,6 +23548,7 @@ mod tests {
         let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
         model.settings_snapshot = Some(SettingsSnapshot {
             path: path.clone(),
+            personal_path: path.clone(),
             auto_compaction: false,
             ..settings_snapshot_fixture()
         });
@@ -23627,6 +23630,7 @@ mod tests {
         model.displayed_session_id = Some("compact-owner".into());
         model.settings_snapshot = Some(SettingsSnapshot {
             path: path.clone(),
+            personal_path: path.clone(),
             ..settings_snapshot_fixture()
         });
         let mut sim = ProgramSimulator::new(model);
@@ -23658,6 +23662,24 @@ mod tests {
             "must not be refused"
         );
         assert_eq!(sim.model().input.text(), "");
+    }
+
+    #[test]
+    fn compact_auto_writes_the_users_file_not_the_project() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = temp.path().join("project.json");
+        let user = temp.path().join("user.json");
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, _submit_rx) = mpsc::channel();
+        let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        model.settings_snapshot = Some(SettingsSnapshot {
+            path: project.clone(),
+            personal_path: user.clone(),
+            ..settings_snapshot_fixture()
+        });
+        assert!(model.route_slash_command("/compact auto 60"));
+        assert!(user.exists());
+        assert!(!project.exists());
     }
 
     #[test]

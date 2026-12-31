@@ -110,7 +110,11 @@ impl SettingsKey {
     const fn is_personal(self) -> bool {
         matches!(
             self,
-            Self::InputKeys | Self::SuggestNext | Self::ClaudeProvider
+            Self::InputKeys
+                | Self::SuggestNext
+                | Self::ClaudeProvider
+                | Self::AutoCompaction
+                | Self::CompactAt
         )
     }
 
@@ -340,6 +344,8 @@ impl SettingsKey {
 #[allow(clippy::struct_excessive_bools)]
 pub struct SettingsSnapshot {
     pub path: PathBuf,
+    /// The user's own file, where personal choices are saved.
+    pub personal_path: PathBuf,
     pub auto_retry: bool,
     pub model_fallback: bool,
     pub fallback_on: FallbackOn,
@@ -521,6 +527,7 @@ impl SettingsController {
         let policy = handle.retry_policy().unwrap_or(self.retry_policy);
         SettingsSnapshot {
             path: self.path.clone(),
+            personal_path: self.model_path.clone(),
             auto_retry: handle.retry_policy().is_some(),
             model_fallback: policy.model_fallback,
             fallback_on: policy.fallback_on,
@@ -1231,6 +1238,33 @@ mod tests {
         assert_eq!(loaded.double_escape_action.as_deref(), Some("fork"));
         assert_eq!(loaded.autocomplete_max_visible, Some(15));
         assert!(!temp.path().join(".pi/settings.json").exists());
+    }
+
+    #[test]
+    fn compaction_choices_are_saved_in_the_users_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = temp.path().join("project.json");
+        let user = temp.path().join("user.json");
+        let mut handle = handle();
+        let mut settings = SettingsController::new(Config::default(), project.clone(), &handle)
+            .with_model_path(user.clone());
+        settings
+            .apply(&mut handle, SettingsKey::CompactAt, "70")
+            .expect("save percent");
+        settings
+            .apply(&mut handle, SettingsKey::AutoCompaction, "off")
+            .expect("save on/off");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&user).expect("user file"))
+                .expect("JSON");
+        assert_eq!(raw["compaction"]["threshold_percent"], 70);
+        assert_eq!(raw["compaction"]["enabled"], false);
+        assert!(!project.exists(), "the project file must stay untouched");
+        assert_eq!(
+            settings.snapshot(&handle).personal_path,
+            user,
+            "the UI saves `/compact auto` there"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 ### Added
 
 - **Automatic compaction starts at 50 percent of the context window.**
-  You can see and change the value. The settings list has a "Compact at" row. `/compact auto 60` saves 60 and turns automatic compaction on, `/compact auto off` turns it off, and `/compact auto` shows the value. During an answer the value is saved at once and used after the answer. The status line shows `CTX ██░░░ 42% / 50%`; on a narrow line the ` / 50%` goes first. A setting you made yourself, `threshold_percent` or `threshold_tokens`, still wins.
+  You can see and change the value. The settings list has a "Compact at" row. `/compact auto 60` saves 60 and turns automatic compaction on, `/compact auto off` turns it off, and `/compact auto` shows the value. During an answer the value is saved at once and used after the answer. The status line shows `CTX ██░░░ 42% / 50%`; on a narrow line the ` / 50%` goes first. A setting you made yourself, `threshold_percent` or `threshold_tokens`, still wins. The on/off state and the percent are saved in your own settings file; a project file with its own compaction setting still wins at the next start.
 
 - **The completion menu works while rpi works.**
   `/` and `@` open the menu during an answer, a tool, a compaction, `!cmd` and a reload. Enter with a row selected takes it and sends nothing; Enter without a row sends as before. Escape closes the menu first, and the next Escape stops the agent.

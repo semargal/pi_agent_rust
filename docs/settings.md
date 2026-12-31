@@ -684,7 +684,7 @@ You can change the percent without editing the file:
 - During an answer, the file is saved at once. The session uses the new value
   after the answer.
 
-A percent you pick this way replaces a saved `threshold_tokens`: the newest
+The "Compact at" row, the compaction on/off row and `/compact auto` save to your own settings file, never a project file. A project file that sets compaction itself still wins at the next start. A percent you pick this way replaces a saved `threshold_tokens`: the newest
 choice wins.
 
 For example, keep the existing reserve and keep-recent budgets while adding

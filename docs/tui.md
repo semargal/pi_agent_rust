@@ -189,6 +189,10 @@ recovery preserves its retry budgets and fallback state for re-enabling;
 disabling compaction invalidates any pending background summary. Settings open
 when the agent is idle. Custom `openSettings` keybindings are supported.
 
+The "Compact at" and automatic compaction rows are personal: they always save
+to your own settings file, like the input keys. A project file that sets
+compaction itself still wins at the next start.
+
 The status line shows the context use and where automatic compaction starts,
 for example `CTX ██░░░ 42% / 50%`. The second number is the effective trigger
 as a percent of the context window, rounded. It also covers
