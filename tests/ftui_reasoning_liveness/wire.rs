@@ -319,11 +319,13 @@ impl Input {
         let mut script = self.script.lock().expect("script");
         let body = rows[1..usize::from(ROWS - 3)].join("\n");
         let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
-        // The prompt mark is not part of the draft.
-        let input = rows[usize::from(ROWS - 2)]
-            .trim()
-            .trim_start_matches('❯')
-            .trim_start();
+        // The lowest prompt mark is the editor. The mark is not part of the draft.
+        let input = rows
+            .iter()
+            .rev()
+            .find_map(|row| row.trim().strip_prefix('❯'))
+            .unwrap_or("no editor")
+            .trim();
         assert!(
             Instant::now() < script.deadline,
             "wire UI stalled at {:?}:\n{}",
